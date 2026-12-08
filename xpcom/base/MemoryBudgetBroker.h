@@ -62,10 +62,11 @@ class MemoryBudgetBroker {
   static void Shutdown();
 
   // Clone a read-only handle to pass to a newly launched child process.
-  static ipc::ReadOnlySharedMemoryHandle CloneReadOnlyHandle();
+  static ::mozilla::ipc::ReadOnlySharedMemoryHandle CloneReadOnlyHandle();
 
   // Child-side attachment of the parent's read-only budget page.
-  static void AttachChildMapping(ipc::ReadOnlySharedMemoryHandle&& aHandle);
+  static void AttachChildMapping(
+      ::mozilla::ipc::ReadOnlySharedMemoryHandle&& aHandle);
 
   // Parent-side updates triggered by process lifecycle & memory pressure.
   static void NoteContentProcessStarted();

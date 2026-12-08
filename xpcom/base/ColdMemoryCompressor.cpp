@@ -11,6 +11,10 @@
 
 #include "js/GCAPI.h"
 #include "mozilla/Atomics.h"
+// Guard against zlib's `#define compress MOZ_Z_compress` in unified builds.
+#ifdef compress
+#  undef compress
+#endif
 #include "mozilla/Compression.h"
 #include "mozilla/StaticMutex.h"
 #include "mozilla/StaticPtr.h"

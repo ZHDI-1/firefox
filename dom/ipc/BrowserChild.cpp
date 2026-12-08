@@ -3147,8 +3147,11 @@ mozilla::ipc::IPCResult BrowserChild::RecvRenderLayers(const bool& aEnabled,
 }
 
 static bool HasAnyVisibleBrowserChildInProcess() {
-  nsTArray<RefPtr<BrowserChild>> children = BrowserChild::GetBrowserChildren();
-  for (const RefPtr<BrowserChild>& child : children) {
+  StaticMutexAutoLock lock(sBrowserChildrenMutex);
+  if (!sBrowserChildren) {
+    return false;
+  }
+  for (BrowserChild* child : sBrowserChildren->Values()) {
     if (child && child->IsVisible()) {
       return true;
     }

@@ -3145,7 +3145,7 @@ void BufferAllocator::freeSmall(void* alloc) {
   if (startOffset > FirstSmallAllocOffset) {
     size_t prevOff = smallRegion->findPrevAllocated(startOffset);
     if (prevOff != SmallRegionSize) {
-      const void* prevAlloc = smallRegion->ptrFromOffset(prevOff);
+      const void* prevAlloc = reinterpret_cast<const void*>(regionBase + prevOff);
       spanStartOffset = prevOff + smallRegion->allocBytes(prevAlloc);
     }
   }

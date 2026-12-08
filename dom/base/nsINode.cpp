@@ -3843,17 +3843,22 @@ class SelectorCache final : public nsExpirationTracker<SelectorCacheKey, 4> {
   StyleSelectorList* GetListOrInsertFrom(const nsACString& aSelector,
                                          F&& aFrom) {
     MOZ_ASSERT(NS_IsMainThread());
-    auto entry = mTable.LookupForAdd(aSelector);
-    if (entry) {
-      return entry.Data().get();
-    }
-    SelectorList list = aFrom();
-    StyleSelectorList* raw = entry.OrInsert([&] { return std::move(list); }).get();
-    auto* key = new SelectorCacheKey(aSelector);
-    if (NS_FAILED(AddObject(key))) {
-      // Shutdown or tracker unavailable: keep the entry out of the leak tracker
-      // and let ClearOnShutdown reclaim mTable.
-      delete key;
+    bool inserted = false;
+    StyleSelectorList* raw =
+        mTable.WithEntryHandle(aSelector, [&](auto&& entry) {
+          if (entry) {
+            return entry.Data().get();
+          }
+          inserted = true;
+          return entry.Insert(aFrom()).get();
+        });
+    if (inserted) {
+      auto* key = new SelectorCacheKey(aSelector);
+      if (NS_FAILED(AddObject(key))) {
+        // Shutdown or tracker unavailable: keep the entry out of the leak
+        // tracker and let ClearOnShutdown reclaim mTable.
+        delete key;
+      }
     }
     return raw;
   }

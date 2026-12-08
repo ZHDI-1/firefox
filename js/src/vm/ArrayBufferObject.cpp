@@ -30,7 +30,9 @@
 
 #include "builtin/Number.h"
 #include "gc/Barrier.h"
+#include "gc/GCInternals.h"
 #include "gc/Memory.h"
+#include "gc/Nursery.h"
 #include "gc/PublicIterators.h"
 #include "gc/Zone.h"
 #include "jit/InlinableNatives.h"
@@ -1938,36 +1940,40 @@ JS_PUBLIC_API void JS::ForEachColdArrayBuffer(JSContext* cx, JS::Realm* realm,
   };
   Vector<BufferRange, 32, SystemAllocPolicy> ranges;
 
+  rt->gc.evictNursery(JS::GCReason::API);
+
   {
-    JS::AutoCheckCannotGC nogc;
+    js::gc::AutoAssertEmptyNursery empty(cx);
     auto scanZone = [&](JS::Zone* zone) {
       if (!zone || zone->isAtomsZone() || zone->isSystemZone()) {
         return;
       }
-      for (auto iter = zone->cellIterUnsafe<JSObject>(); !iter.done();
-           iter.next()) {
-        JSObject* obj = iter.get();
-        if (!obj->is<ArrayBufferObject>()) {
-          continue;
-        }
-        auto* ab = &obj->as<ArrayBufferObject>();
-        if (realm && ab->realm() != realm) {
-          continue;
-        }
-        if (ab->isDetached() || ab->isExternal() || ab->isMapped() ||
-            ab->isInlineData() || ab->isNoData() || ab->hasUserOwnedData()) {
-          continue;
-        }
-        if (!ab->isMalloced() && !ab->isWasm()) {
-          continue;
-        }
-        size_t len = ab->byteLength();
-        uint8_t* ptr = ab->dataPointer();
-        if (!ptr || len < minBytes) {
-          continue;
-        }
-        if (!ranges.append(BufferRange{ptr, len})) {
-          break;
+      for (auto kind : gc::ObjectAllocKinds()) {
+        for (auto iter = zone->cellIterUnsafe<JSObject>(kind, empty);
+             !iter.done(); iter.next()) {
+          JSObject* obj = iter.get();
+          if (!obj->is<ArrayBufferObject>()) {
+            continue;
+          }
+          auto* ab = &obj->as<ArrayBufferObject>();
+          if (realm && ab->realm() != realm) {
+            continue;
+          }
+          if (ab->isDetached() || ab->isExternal() || ab->isMapped() ||
+              ab->isInlineData() || ab->isNoData() || ab->hasUserOwnedData()) {
+            continue;
+          }
+          if (!ab->isMalloced() && !ab->isWasm()) {
+            continue;
+          }
+          size_t len = ab->byteLength();
+          uint8_t* ptr = ab->dataPointer();
+          if (!ptr || len < minBytes) {
+            continue;
+          }
+          if (!ranges.append(BufferRange{ptr, len})) {
+            return;
+          }
         }
       }
     };

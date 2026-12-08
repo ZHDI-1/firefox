@@ -211,8 +211,7 @@ nsresult AttrArray::RemoveAttrAt(uint32_t aPos, nsAttrValue& aValue) {
           (impl->mAttrCount - aPos - 1) * sizeof(InternalAttr));
 
   --impl->mAttrCount;
-  if (impl->mAttrCount == 0 && !impl->GetMappedDeclarationBlock() &&
-      !impl->IsPendingMappedAttributeEvaluation()) {
+  if (impl->mAttrCount == 0 && impl->mMappedAttributeBits == 0) {
     // Reclaim heap allocation back to zero-heap tagged inline bloom filter.
     uint64_t bloom = impl->mSubtreeBloomFilter;
     mImpl.reset();

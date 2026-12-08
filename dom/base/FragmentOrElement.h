@@ -325,7 +325,7 @@ class FragmentOrElement : public nsIContent {
 
     ARIAAttrElementsData* EnsureARIAAttrData() {
       if (!mARIAAttrData) {
-        mARIAAttrData = MakeUnique<ARIAAttrElementsData>();
+        mARIAAttrData.reset(new ARIAAttrElementsData());
       }
       return mARIAAttrData.get();
     }

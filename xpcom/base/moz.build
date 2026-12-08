@@ -153,6 +153,7 @@ EXPORTS.mozilla += [
 ]
 
 SOURCES += [
+    "ColdMemoryCompressor.cpp",
     # nsDebugImpl isn't unified because we disable PGO so that NS_ABORT_OOM isn't
     # optimized away oddly.
     "nsDebugImpl.cpp",
@@ -168,7 +169,6 @@ UNIFIED_SOURCES += [
     "AvailableMemoryTracker.cpp",
     "AvailableMemoryWatcher.cpp",
     "ClearOnShutdown.cpp",
-    "ColdMemoryCompressor.cpp",
     "CollectorLogAnalyzer.cpp",
     "CycleCollectedJSContext.cpp",
     "CycleCollectedJSRuntime.cpp",

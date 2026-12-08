@@ -6,6 +6,7 @@
 #include "malloc_decls.h"
 
 #include <stdlib.h>
+#include <pthread.h>
 #include <mach/mach_types.h>
 #include "mozilla/Assertions.h"
 
@@ -18,7 +19,7 @@
 #include "malloc_decls.h"
 
 #define MALLOC_DECL(name, return_type, ...) \
-  MOZ_JEMALLOC_API return_type name##_impl(__VA_ARGS__);
+  MOZ_JEMALLOC_API return_type name(__VA_ARGS__);
 #define MALLOC_FUNCS MALLOC_FUNCS_JEMALLOC
 #include "malloc_decls.h"
 
@@ -210,14 +211,11 @@ static void zone_batch_free(malloc_zone_t* zone, void** to_be_freed,
 }
 
 static size_t zone_pressure_relief(malloc_zone_t* zone, size_t goal) {
-  jemalloc_stats_t before, after;
-  jemalloc_stats_impl(&before, NULL);
-  jemalloc_free_dirty_pages_impl();
-  jemalloc_purge_freed_pages_impl();
-  jemalloc_stats_impl(&after, NULL);
-  size_t before_unused = before.pages_dirty + before.pages_madvised;
-  size_t after_unused = after.pages_dirty + after.pages_madvised;
-  return before_unused > after_unused ? before_unused - after_unused : 0;
+  jemalloc_free_dirty_pages();
+  if (pthread_main_np()) {
+    jemalloc_purge_freed_pages();
+  }
+  return 0;
 }
 
 static size_t zone_good_size(malloc_zone_t* zone, size_t size) {

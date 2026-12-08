@@ -10685,8 +10685,8 @@ void PresShell::ShedTransientState(bool aClearTextRuns) {
     }
   }
 
-  if (mStyleSet) {
-    mStyleSet->MaybeGCRuleTree();
+  if (auto* styleSet = StyleSet()) {
+    styleSet->MaybeGCRuleTree();
   }
 
   if (mPresContext && !AssumeAllFramesVisible() &&

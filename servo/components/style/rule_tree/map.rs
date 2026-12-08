@@ -171,7 +171,8 @@ where
                     if map.is_empty() {
                         self.inner = MapInner::Empty;
                     } else if map.len() == 1 {
-                        if let Some((_, remaining)) = map.drain().next() {
+                        let remaining = map.drain().next().map(|(_, v)| v);
+                        if let Some(remaining) = remaining {
                             self.inner = MapInner::One(remaining);
                         }
                     } else if map.capacity() > 16 && map.len() * 4 < map.capacity() {

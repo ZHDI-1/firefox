@@ -2161,7 +2161,10 @@ Element* Element::GetAttrAssociatedElementInternal(nsAtom* aAttr,
   bool hasExplicitEl = false;
 
   if (const nsExtendedDOMSlots* slots = GetExistingExtendedDOMSlots()) {
-    nsWeakPtr weakExplicitEl = slots->mExplicitlySetAttrElementMap.Get(aAttr);
+    nsWeakPtr weakExplicitEl =
+        slots->mARIAAttrData
+            ? slots->mARIAAttrData->mExplicitlySetAttrElementMap.Get(aAttr)
+            : nullptr;
     if (nsCOMPtr<Element> explicitEl = do_QueryReferent(weakExplicitEl)) {
       hasExplicitEl = true;
 
@@ -2220,7 +2223,8 @@ Maybe<nsTArray<RefPtr<Element>>> Element::GetUnresolvedAttributeTargetElements(
   // 2. Let unresolvedTargets be « ».
   nsTArray<RefPtr<Element>> elements;
   auto& [explicitlySetAttrElements, _] =
-      ExtendedDOMSlots()->mAttrElementsMap.LookupOrInsert(aAttr);
+      ExtendedDOMSlots()->EnsureARIAAttrData()->mAttrElementsMap.LookupOrInsert(
+          aAttr);
 
   if (explicitlySetAttrElements) {
     // 3. If element has an explicitly set attr-elements:
@@ -2309,7 +2313,8 @@ void Element::GetAttrAssociatedElementsForBindings(
       GetAttrAssociatedElementsInternal(aAttr, true);
 
   auto& [_, cachedAttrElements] =
-      ExtendedDOMSlots()->mAttrElementsMap.LookupOrInsert(aAttr);
+      ExtendedDOMSlots()->EnsureARIAAttrData()->mAttrElementsMap.LookupOrInsert(
+          aAttr);
   // aUseCachedValue is null when the binding has no cached attr-associated
   // elements object for this JS world yet, even if another world filled
   // cachedAttrElements. In that case we must return the freshly computed
@@ -2339,13 +2344,17 @@ void Element::GetAttrAssociatedElementsForBindings(
 
 void Element::ClearExplicitlySetAttrElement(nsAtom* aAttr) {
   if (auto* slots = GetExistingExtendedDOMSlots()) {
-    slots->mExplicitlySetAttrElementMap.Remove(aAttr);
+    if (slots->mARIAAttrData) {
+      slots->mARIAAttrData->mExplicitlySetAttrElementMap.Remove(aAttr);
+    }
   }
 }
 
 void Element::ClearExplicitlySetAttrElements(nsAtom* aAttr) {
   if (auto* slots = GetExistingExtendedDOMSlots()) {
-    slots->mAttrElementsMap.Remove(aAttr);
+    if (slots->mARIAAttrData) {
+      slots->mARIAAttrData->mAttrElementsMap.Remove(aAttr);
+    }
   }
 }
 
@@ -2368,7 +2377,7 @@ void Element::ExplicitlySetAttrElement(nsAtom* aAttr, Element* aElement) {
 #endif
     SetAttr(aAttr, EmptyString(), IgnoreErrors());
     nsExtendedDOMSlots* slots = ExtendedDOMSlots();
-    slots->mExplicitlySetAttrElementMap.InsertOrUpdate(
+    slots->EnsureARIAAttrData()->mExplicitlySetAttrElementMap.InsertOrUpdate(
         aAttr, do_GetWeakReference(aElement));
 #ifdef ACCESSIBILITY
     if (accService) {
@@ -2417,7 +2426,9 @@ void Element::ExplicitlySetAttrElements(
     UnsetAttr(aAttr, IgnoreErrors());
   } else {
     SetAttr(aAttr, EmptyString(), IgnoreErrors());
-    auto& entry = ExtendedDOMSlots()->mAttrElementsMap.LookupOrInsert(aAttr);
+    auto& entry = ExtendedDOMSlots()
+                      ->EnsureARIAAttrData()
+                      ->mAttrElementsMap.LookupOrInsert(aAttr);
     entry.first.emplace(nsTArray<nsWeakPtr>());
     for (Element* el : aElements.Value()) {
       entry.first->AppendElement(do_GetWeakReference(el));
@@ -2433,9 +2444,12 @@ void Element::ExplicitlySetAttrElements(
 
 Element* Element::GetExplicitlySetAttrElement(nsAtom* aAttr) const {
   if (const nsExtendedDOMSlots* slots = GetExistingExtendedDOMSlots()) {
-    nsWeakPtr weakAttrEl = slots->mExplicitlySetAttrElementMap.Get(aAttr);
-    if (nsCOMPtr<Element> attrEl = do_QueryReferent(weakAttrEl)) {
-      return attrEl;
+    if (slots->mARIAAttrData) {
+      nsWeakPtr weakAttrEl =
+          slots->mARIAAttrData->mExplicitlySetAttrElementMap.Get(aAttr);
+      if (nsCOMPtr<Element> attrEl = do_QueryReferent(weakAttrEl)) {
+        return attrEl;
+      }
     }
   }
   return nullptr;
@@ -2444,16 +2458,20 @@ Element* Element::GetExplicitlySetAttrElement(nsAtom* aAttr) const {
 Maybe<nsTArray<RefPtr<dom::Element>>> Element::GetExplicitlySetAttrElements(
     nsAtom* aAttr) const {
   if (const nsExtendedDOMSlots* slots = GetExistingExtendedDOMSlots()) {
-    if (auto attrElementsMaybeEntry = slots->mAttrElementsMap.Lookup(aAttr)) {
-      auto& [attrElements, cachedAttrElements] = attrElementsMaybeEntry.Data();
-      if (attrElements) {
-        nsTArray<RefPtr<dom::Element>> elements;
-        for (const nsWeakPtr& weakEl : *attrElements) {
-          if (nsCOMPtr<Element> attrEl = do_QueryReferent(weakEl)) {
-            elements.AppendElement(attrEl);
+    if (slots->mARIAAttrData) {
+      if (auto attrElementsMaybeEntry =
+              slots->mARIAAttrData->mAttrElementsMap.Lookup(aAttr)) {
+        auto& [attrElements, cachedAttrElements] =
+            attrElementsMaybeEntry.Data();
+        if (attrElements) {
+          nsTArray<RefPtr<dom::Element>> elements;
+          for (const nsWeakPtr& weakEl : *attrElements) {
+            if (nsCOMPtr<Element> attrEl = do_QueryReferent(weakEl)) {
+              elements.AppendElement(attrEl);
+            }
           }
+          return Some(std::move(elements));
         }
-        return Some(std::move(elements));
       }
     }
   }
@@ -2509,7 +2527,9 @@ Element* Element::AddAttrAssociatedElementObserver(
       FragmentOrElement::nsExtendedDOMSlots::AttrElementObserverCallbackData;
 
   AttrElementObserverData& observerData =
-      ExtendedDOMSlots()->mAttrElementObserverMap.LookupOrInsert(aAttr);
+      ExtendedDOMSlots()
+          ->EnsureARIAAttrData()
+          ->mAttrElementObserverMap.LookupOrInsert(aAttr);
 
   // TODO (bug 1997286): Observe explicitly set attr-element binding/unbinding.
 
@@ -2654,8 +2674,11 @@ void Element::IDREFAttributeValueChanged(nsAtom* aAttr,
 FragmentOrElement::nsExtendedDOMSlots::AttrElementObserverData*
 Element::GetAttrElementObserverData(nsAtom* aAttr) {
   if (const nsExtendedDOMSlots* slots = GetExistingExtendedDOMSlots()) {
-    if (auto entry = slots->mAttrElementObserverMap.Lookup(aAttr)) {
-      return &entry.Data();
+    if (slots->mARIAAttrData) {
+      if (auto entry =
+              slots->mARIAAttrData->mAttrElementObserverMap.Lookup(aAttr)) {
+        return &entry.Data();
+      }
     }
   }
   return nullptr;
@@ -2667,7 +2690,11 @@ void Element::DeleteAttrAssociatedElementObserverData(nsAtom* aAttr) {
     RemoveDocOrShadowObserversForAttrAssociatedElement(*docOrShadow, aAttr);
   }
 
-  ExtendedDOMSlots()->mAttrElementObserverMap.Remove(aAttr);
+  if (nsExtendedDOMSlots* slots = GetExistingExtendedDOMSlots()) {
+    if (slots->mARIAAttrData) {
+      slots->mARIAAttrData->mAttrElementObserverMap.Remove(aAttr);
+    }
+  }
 }
 
 void Element::AddDocOrShadowObserversForAttrAssociatedElement(
@@ -2747,9 +2774,12 @@ void Element::RemoveDocOrShadowObserversForAttrAssociatedElement(
 void Element::BindAttrAssociatedElementObservers(
     DocumentOrShadowRoot& aContainingDocOrShadow) {
   if (const nsExtendedDOMSlots* slots = GetExistingExtendedDOMSlots()) {
-    for (const RefPtr<nsAtom>& attr : slots->mAttrElementObserverMap.Keys()) {
-      AddDocOrShadowObserversForAttrAssociatedElement(aContainingDocOrShadow,
-                                                      attr);
+    if (slots->mARIAAttrData) {
+      for (const RefPtr<nsAtom>& attr :
+           slots->mARIAAttrData->mAttrElementObserverMap.Keys()) {
+        AddDocOrShadowObserversForAttrAssociatedElement(aContainingDocOrShadow,
+                                                        attr);
+      }
     }
   }
 }
@@ -2757,9 +2787,12 @@ void Element::BindAttrAssociatedElementObservers(
 void Element::UnbindAttrAssociatedElementObservers(
     DocumentOrShadowRoot& aContainingDocOrShadow) {
   if (const nsExtendedDOMSlots* slots = GetExistingExtendedDOMSlots()) {
-    for (const RefPtr<nsAtom>& attr : slots->mAttrElementObserverMap.Keys()) {
-      RemoveDocOrShadowObserversForAttrAssociatedElement(aContainingDocOrShadow,
-                                                         attr);
+    if (slots->mARIAAttrData) {
+      for (const RefPtr<nsAtom>& attr :
+           slots->mARIAAttrData->mAttrElementObserverMap.Keys()) {
+        RemoveDocOrShadowObserversForAttrAssociatedElement(
+            aContainingDocOrShadow, attr);
+      }
     }
   }
 }
@@ -2769,7 +2802,9 @@ void Element::AddReferenceTargetChangeObserver(
   if (!StaticPrefs::dom_shadowdom_referenceTarget_enabled()) {
     return;
   }
-  ExtendedDOMSlots()->mReferenceTargetObservers.Insert({aObserver, aData});
+  ExtendedDOMSlots()
+      ->EnsureARIAAttrData()
+      ->mReferenceTargetObservers.Insert({aObserver, aData});
 }
 
 void Element::RemoveReferenceTargetChangeObserver(
@@ -2778,10 +2813,10 @@ void Element::RemoveReferenceTargetChangeObserver(
     return;
   }
   nsExtendedDOMSlots* slots = GetExistingExtendedDOMSlots();
-  if (!slots) {
+  if (!slots || !slots->mARIAAttrData) {
     return;
   }
-  slots->mReferenceTargetObservers.Remove({aObserver, aData});
+  slots->mARIAAttrData->mReferenceTargetObservers.Remove({aObserver, aData});
 }
 
 void Element::NotifyReferenceTargetChanged() {
@@ -2789,34 +2824,26 @@ void Element::NotifyReferenceTargetChanged() {
       FragmentOrElement::nsExtendedDOMSlots::ReferenceTargetChangeCallback;
 
   nsExtendedDOMSlots* slots = GetExistingExtendedDOMSlots();
-  if (!slots) {
+  if (!slots || !slots->mARIAAttrData) {
     return;
   }
 
-  // TODO (bug 1983819): Adjust initial N for the increased number of callbacks
-  // once accessibility code is listening for reference target changes.
-  // At time of writing, 2 accounts for:
-  // - (Rarely) observer in ShadowRoot for nested shadow roots, and EITHER
-  //   - Observer in nsLabelsNodeList to update the .labels property, OR
-  //   - Observer added via AddAttrAssociatedElementObserver() call in
-  //     nsGenericHTMLFormElement for form-associated elements using the form
-  //     content attribute, to ensure the form's .elements list is updated.
+  auto& observers = slots->mARIAAttrData->mReferenceTargetObservers;
   AutoTArray<ReferenceTargetChangeCallback, 2> callbacks;
-  callbacks.SetCapacity(slots->mReferenceTargetObservers.Count());
-  for (auto iter = slots->mReferenceTargetObservers.begin();
-       iter != slots->mReferenceTargetObservers.end(); ++iter) {
+  callbacks.SetCapacity(observers.Count());
+  for (auto iter = observers.begin(); iter != observers.end(); ++iter) {
     const ReferenceTargetChangeCallback& from = *iter;
     ReferenceTargetChangeCallback callback({from.mObserver, from.mData});
     callbacks.AppendElement(callback);
   }
 
   for (const ReferenceTargetChangeCallback& callback : callbacks) {
-    if (!slots->mReferenceTargetObservers.Contains(callback)) {
+    if (!observers.Contains(callback)) {
       continue;
     }
     bool keep = callback.mObserver(callback.mData);
     if (!keep) {
-      slots->mReferenceTargetObservers.Remove(callback);
+      observers.Remove(callback);
     }
   }
 }

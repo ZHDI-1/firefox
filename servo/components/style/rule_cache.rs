@@ -277,6 +277,10 @@ impl RuleCache {
             color_scheme: conditions.color_scheme,
             sibling_count_parent: conditions.sibling_count_parent,
         };
+        const MAX_RULE_CACHE_ENTRIES: usize = 4096;
+        if self.map.len() >= MAX_RULE_CACHE_ENTRIES && !self.map.contains_key(&rules) {
+            self.map.clear();
+        }
         self.map
             .entry(rules)
             .or_default()

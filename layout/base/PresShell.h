@@ -866,6 +866,14 @@ class PresShell final : public nsStubDocumentObserver,
   bool IsFrozen() { return mFrozen; }
 
   /**
+   * Release rebuildable transient layout/style caches (RetainedDisplayListBuilder,
+   * text runs pinning gfxFonts, RuleTree dead nodes, and approximate frame
+   * visibility locks) when backgrounded, frozen into BFCache, or under memory
+   * pressure.
+   */
+  void ShedTransientState(bool aClearTextRuns);
+
+  /**
    * Restarts refresh drivers in this presentation and in the
    * presentations of subdocuments, then do a full invalidate of the content
    * area.
@@ -3181,6 +3189,10 @@ class PresShell final : public nsStubDocumentObserver,
 
   nsRevocableEventPtr<nsRunnableMethod<PresShell>>
       mUpdateApproximateFrameVisibilityEvent;
+
+  // One-shot low-priority timer to shed transient layout caches (L1) after
+  // this PresShell becomes inactive (background tab).
+  nsCOMPtr<nsITimer> mInactiveShedTimer;
 
   // A set of frames that were visible or could be visible soon at the time
   // that we last did an approximate frame visibility update.

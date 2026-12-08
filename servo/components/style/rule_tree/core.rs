@@ -91,10 +91,9 @@ impl RuleTree {
     }
 }
 
-/// The number of RuleNodes added to the free list before we will consider
-/// doing a GC when calling maybe_gc().  (The value is copied from Gecko,
-/// where it likely did not result from a rigorous performance analysis.)
-const RULE_TREE_GC_INTERVAL: usize = 300;
+/// Lowered from 300 to 64 so freed rule subtrees and pinned StyleSources
+/// reclaim promptly on restyle and background transient shedding.
+const RULE_TREE_GC_INTERVAL: usize = 64;
 
 /// A node in the rule tree.
 struct RuleNode {

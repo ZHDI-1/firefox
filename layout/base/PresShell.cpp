@@ -68,7 +68,9 @@
 #include "mozilla/ScrollContainerFrame.h"
 #include "mozilla/ScrollTypes.h"
 #include "mozilla/ServoBindings.h"
+#include "RetainedDisplayListBuilder.h"
 #include "mozilla/ServoStyleSet.h"
+#include "nsTextFrame.h"
 #include "mozilla/Sprintf.h"
 #include "mozilla/StartupTimeline.h"
 #include "mozilla/StaticAnalysisFunctions.h"
@@ -1163,6 +1165,11 @@ void PresShell::Destroy() {
   mSynthMouseMoveEvent.Revoke();
 
   mUpdateApproximateFrameVisibilityEvent.Revoke();
+
+  if (mInactiveShedTimer) {
+    mInactiveShedTimer->Cancel();
+    mInactiveShedTimer = nullptr;
+  }
 
   // Untrack (and thus unlock) this document's visible images as the pres shell
   // goes away, but do not force-discard their decoded surfaces. Dropping a pres
@@ -10603,6 +10610,11 @@ static CallState FreezeSubDocument(Document& aDocument) {
 void PresShell::Freeze(bool aIncludeSubDocuments) {
   mUpdateApproximateFrameVisibilityEvent.Revoke();
 
+  if (mInactiveShedTimer) {
+    mInactiveShedTimer->Cancel();
+    mInactiveShedTimer = nullptr;
+  }
+
   MaybeReleaseCapturingContent();
 
   if (mCaret) {
@@ -10630,6 +10642,46 @@ void PresShell::Freeze(bool aIncludeSubDocuments) {
   mFrozen = true;
   if (mDocument) {
     UpdateImageLockingState();
+  }
+  ShedTransientState(/* aClearTextRuns = */ true);
+}
+
+void PresShell::ShedTransientState(bool aClearTextRuns) {
+  if (mIsDestroying || mHaveShutDown) {
+    return;
+  }
+
+  if (nsIFrame* rootFrame = GetRootFrame()) {
+    // Drop cached RetainedDisplayListBuilder, its DAG/AutoTArray buffers, and
+    // retained DisplayListArena items; next paint rebuilds cleanly on demand.
+    rootFrame->RemoveProperty(RetainedDisplayListBuilder::Cached());
+
+    if (aClearTextRuns) {
+      // Iteratively clear gfxTextRuns so background/BFCache documents release
+      // shaped glyph arrays and stop pinning gfxFonts in gfxFontCache.
+      AutoTArray<nsIFrame*, 64> stack;
+      stack.AppendElement(rootFrame);
+      while (!stack.IsEmpty()) {
+        nsIFrame* frame = stack.PopLastElement();
+        if (frame->IsTextFrame()) {
+          static_cast<nsTextFrame*>(frame)->ClearTextRuns();
+        }
+        for (const auto& list : frame->ChildLists()) {
+          for (nsIFrame* child : list.mList) {
+            stack.AppendElement(child);
+          }
+        }
+      }
+    }
+  }
+
+  if (mStyleSet) {
+    mStyleSet->MaybeGCRuleTree();
+  }
+
+  if (mPresContext && !AssumeAllFramesVisible() &&
+      mPresContext->IsRootContentDocumentInProcess()) {
+    DoUpdateApproximateFrameVisibility(/* aRemoveOnly = */ true);
   }
 }
 
@@ -11104,10 +11156,7 @@ PresShell::Observe(nsISupports* aSubject, const char* aTopic,
   }
 
   if (!nsCRT::strcmp(aTopic, "memory-pressure")) {
-    if (!AssumeAllFramesVisible() &&
-        mPresContext->IsRootContentDocumentInProcess()) {
-      DoUpdateApproximateFrameVisibility(/* aRemoveOnly = */ true);
-    }
+    ShedTransientState(/* aClearTextRuns = */ !mIsActive);
     return NS_OK;
   }
 
@@ -12158,6 +12207,10 @@ void PresShell::SetIsActive(bool aIsActive) {
   }
 
   if (aIsActive) {
+    if (mInactiveShedTimer) {
+      mInactiveShedTimer->Cancel();
+      mInactiveShedTimer = nullptr;
+    }
 #ifdef ACCESSIBILITY
     if (nsAccessibilityService* accService = GetAccService()) {
       accService->PresShellActivated(this);
@@ -12166,6 +12219,24 @@ void PresShell::SetIsActive(bool aIsActive) {
     if (nsIFrame* rootFrame = GetRootFrame()) {
       rootFrame->SchedulePaint();
     }
+  } else if (activityChanged && !mIsDestroying && !mHaveShutDown) {
+    // Schedule L1 transient state shedding 15s after entering background.
+    if (mInactiveShedTimer) {
+      mInactiveShedTimer->Cancel();
+      mInactiveShedTimer = nullptr;
+    }
+    RefPtr<PresShell> self(this);
+    NS_NewTimerWithCallback(
+        getter_AddRefs(mInactiveShedTimer),
+        [self](nsITimer*) {
+          self->mInactiveShedTimer = nullptr;
+          if (!self->mIsActive && !self->mIsDestroying &&
+              !self->mHaveShutDown) {
+            self->ShedTransientState(/* aClearTextRuns = */ true);
+          }
+        },
+        15000, nsITimer::TYPE_ONE_SHOT_LOW_PRIORITY,
+        "PresShell::InactiveShedTimer"_ns);
   }
 }
 

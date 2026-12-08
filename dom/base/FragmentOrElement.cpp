@@ -354,8 +354,10 @@ void FragmentOrElement::nsExtendedDOMSlots::UnlinkExtendedSlots(
     mAnimations = nullptr;
     aContent.ClearMayHaveAnimations();
   }
-  mExplicitlySetAttrElementMap.Clear();
-  mAttrElementsMap.Clear();
+  if (mARIAAttrData) {
+    mARIAAttrData->mExplicitlySetAttrElementMap.Clear();
+    mARIAAttrData->mAttrElementsMap.Clear();
+  }
   mRadioGroupContainer = nullptr;
   mPart = nullptr;
 }
@@ -379,12 +381,14 @@ void FragmentOrElement::nsExtendedDOMSlots::TraverseExtendedSlots(
   NS_CYCLE_COLLECTION_NOTE_EDGE_NAME(aCb, "mSlots->mPart");
   aCb.NoteXPCOMChild(mPart.get());
 
-  for (auto& tableEntry : mAttrElementsMap) {
-    auto& [explicitlySetElements, cachedAttrElements] =
-        *tableEntry.GetModifiableData();
-    if (cachedAttrElements) {
-      ImplCycleCollectionTraverse(aCb, *cachedAttrElements,
-                                  "cached attribute elements entry", 0);
+  if (mARIAAttrData) {
+    for (auto& tableEntry : mARIAAttrData->mAttrElementsMap) {
+      auto& [explicitlySetElements, cachedAttrElements] =
+          *tableEntry.GetModifiableData();
+      if (cachedAttrElements) {
+        ImplCycleCollectionTraverse(aCb, *cachedAttrElements,
+                                    "cached attribute elements entry", 0);
+      }
     }
   }
 
@@ -417,6 +421,17 @@ size_t FragmentOrElement::nsExtendedDOMSlots::SizeOfExcludingThis(
   // report the memory it's using directly.
   if (mControllers) {
     n += aMallocSizeOf(mControllers);
+  }
+  if (mARIAAttrData) {
+    n += aMallocSizeOf(mARIAAttrData.get());
+    n += mARIAAttrData->mExplicitlySetAttrElementMap.ShallowSizeOfExcludingThis(
+        aMallocSizeOf);
+    n += mARIAAttrData->mAttrElementsMap.ShallowSizeOfExcludingThis(
+        aMallocSizeOf);
+    n += mARIAAttrData->mAttrElementObserverMap.ShallowSizeOfExcludingThis(
+        aMallocSizeOf);
+    n += mARIAAttrData->mReferenceTargetObservers.ShallowSizeOfExcludingThis(
+        aMallocSizeOf);
   }
 
   if (mSavedScrollState) {

@@ -24,7 +24,7 @@
 using mozilla::CheckedUint32;
 
 // Attribute arrays belong to nodes, which only live on the main thread.
-static void* AllocateImpl(size_t aSize) {
+static arena_id_t GetAttrArrayArena() {
   MOZ_ASSERT(NS_IsMainThread());
   static const arena_id_t sArena = [] {
     arena_params_t params;
@@ -32,7 +32,11 @@ static void* AllocateImpl(size_t aSize) {
     params.mLabel = "AttrArray";
     return moz_create_arena_with_params(&params);
   }();
-  return moz_arena_malloc(sArena, aSize);
+  return sArena;
+}
+
+static void* AllocateImpl(size_t aSize) {
+  return moz_arena_malloc(GetAttrArrayArena(), aSize);
 }
 
 AttrArray::Impl::~Impl() {
@@ -207,6 +211,13 @@ nsresult AttrArray::RemoveAttrAt(uint32_t aPos, nsAttrValue& aValue) {
           (impl->mAttrCount - aPos - 1) * sizeof(InternalAttr));
 
   --impl->mAttrCount;
+  if (impl->mAttrCount == 0 && !impl->GetMappedDeclarationBlock() &&
+      !impl->IsPendingMappedAttributeEvaluation()) {
+    // Reclaim heap allocation back to zero-heap tagged inline bloom filter.
+    uint64_t bloom = impl->mSubtreeBloomFilter;
+    mImpl.reset();
+    SetTaggedBloom(bloom);
+  }
   return NS_OK;
 }
 
@@ -344,7 +355,9 @@ bool AttrArray::GrowBy(uint32_t aGrowSize) {
     return false;
   }
 
-  if (capacity.value() <= kLinearThreshold) {
+  if (capacity.value() == 0 && minCapacity.value() <= 2) {
+    capacity = 2;
+  } else if (capacity.value() <= kLinearThreshold) {
     do {
       capacity += kLinearGrowSize;
       if (!capacity.isValid()) {
@@ -394,9 +407,10 @@ bool AttrArray::GrowTo(uint32_t aCapacity) {
     oldBloom = GetTaggedBloom();
   }
 
-  Impl* newImpl =
-      static_cast<Impl*>(oldImpl ? realloc(oldImpl, sizeInBytes.value())
-                                 : AllocateImpl(sizeInBytes.value()));
+  Impl* newImpl = static_cast<Impl*>(
+      oldImpl ? moz_arena_realloc(GetAttrArrayArena(), oldImpl,
+                                  sizeInBytes.value())
+              : AllocateImpl(sizeInBytes.value()));
   if (!newImpl) {
     if (oldImpl) {
       SetImpl(oldImpl);

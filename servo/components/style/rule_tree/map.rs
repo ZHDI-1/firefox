@@ -165,7 +165,21 @@ where
                     _ => unreachable!(),
                 }
             },
-            MapInner::Map(map) => map.remove(key),
+            MapInner::Map(map) => {
+                let removed = map.remove(key);
+                if removed.is_some() {
+                    if map.is_empty() {
+                        self.inner = MapInner::Empty;
+                    } else if map.len() == 1 {
+                        if let Some((_, remaining)) = map.drain().next() {
+                            self.inner = MapInner::One(remaining);
+                        }
+                    } else if map.capacity() > 16 && map.len() * 4 < map.capacity() {
+                        map.shrink_to_fit();
+                    }
+                }
+                removed
+            },
             MapInner::Empty | MapInner::One(_) => None,
         }
     }

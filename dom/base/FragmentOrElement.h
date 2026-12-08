@@ -250,23 +250,6 @@ class FragmentOrElement : public nsIContent {
     /** An object implementing the .part property for this element. */
     RefPtr<nsDOMTokenList> mPart;
 
-    /**
-     * Explicitly set attr-element, see
-     * https://html.spec.whatwg.org/#explicitly-set-attr-element
-     */
-    nsTHashMap<RefPtr<nsAtom>, nsWeakPtr> mExplicitlySetAttrElementMap;
-    /**
-     * Explicitly set attr-elements, see
-     * https://html.spec.whatwg.org/#explicitly-set-attr-elements
-     *
-     * The first member of the pair are the explicitly set attr-elements. The
-     * second member is the cached attr-associated elements.
-     */
-
-    nsTHashMap<RefPtr<nsAtom>, std::pair<Maybe<nsTArray<nsWeakPtr>>,
-                                         Maybe<nsTArray<RefPtr<Element>>>>>
-        mAttrElementsMap;
-
     typedef bool (*AttrTargetObserver)(Element* aOldElement,
                                        Element* aNewelement,
                                        Element* aThisElement);
@@ -288,7 +271,6 @@ class FragmentOrElement : public nsIContent {
       // Used for removing the IDTargetObserver(s)
       UniquePtr<AttrElementObserverCallbackData> mCallbackData;
     };
-    nsTHashMap<RefPtr<nsAtom>, AttrElementObserverData> mAttrElementObserverMap;
 
     /**
      * Callback called when an element's resolved reference target changes.
@@ -328,7 +310,27 @@ class FragmentOrElement : public nsIContent {
 
       ReferenceTargetChangeCallback mKey;
     };
-    nsTHashSet<ReferenceTargetChangeCallbackEntry> mReferenceTargetObservers;
+
+    // Lazily allocated sidecar for rarely-used ARIA attr-element &
+    // reference-target maps (saves ~160 B per nsExtendedDOMSlots / FatSlots).
+    struct ARIAAttrElementsData {
+      nsTHashMap<RefPtr<nsAtom>, nsWeakPtr> mExplicitlySetAttrElementMap;
+      nsTHashMap<RefPtr<nsAtom>, std::pair<Maybe<nsTArray<nsWeakPtr>>,
+                                           Maybe<nsTArray<RefPtr<Element>>>>>
+          mAttrElementsMap;
+      nsTHashMap<RefPtr<nsAtom>, AttrElementObserverData>
+          mAttrElementObserverMap;
+      nsTHashSet<ReferenceTargetChangeCallbackEntry> mReferenceTargetObservers;
+    };
+
+    ARIAAttrElementsData* EnsureARIAAttrData() {
+      if (!mARIAAttrData) {
+        mARIAAttrData = MakeUnique<ARIAAttrElementsData>();
+      }
+      return mARIAAttrData.get();
+    }
+
+    UniquePtr<ARIAAttrElementsData> mARIAAttrData;
   };
 
   class nsDOMSlots : public nsIContent::nsContentSlots {

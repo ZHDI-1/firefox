@@ -917,6 +917,9 @@ child:
      */
     async RenderLayers(bool aEnabled, uint64_t aEpoch);
 
+    // Firefox ULTRA five-tier hibernation control (0=Active, 1=L1, 2=L2, 3=L3).
+    async SetHibernationLevel(uint32_t aLevel);
+
     /**
      * Communicates the child that we want layers to be preserved even when the
      * browser is inactive.

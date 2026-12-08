@@ -20,6 +20,7 @@
 #include "VRManagerChild.h"
 #include "mozilla/Assertions.h"
 #include "mozilla/BasePrincipal.h"
+#include "mozilla/ColdMemoryCompressor.h"
 #include "mozilla/EventForwards.h"
 #include "mozilla/EventListenerManager.h"
 #include "mozilla/HoldDropJSObjects.h"
@@ -54,6 +55,7 @@
 #include "mozilla/dom/PBrowser.h"
 #include "mozilla/dom/PaymentRequestChild.h"
 #include "mozilla/dom/PointerEventHandler.h"
+#include "mozilla/dom/ScriptSettings.h"
 #include "mozilla/dom/SessionStoreChild.h"
 #include "mozilla/dom/SessionStoreUtils.h"
 #include "mozilla/dom/UserActivation.h"
@@ -83,6 +85,13 @@
 #include "nsContentPermissionHelper.h"
 #include "nsContentUtils.h"
 #include "nsDeviceContext.h"
+#include "nsGlobalWindowInner.h"
+#include "nsJSEnvironment.h"
+#include "mozilla/image/SurfaceCache.h"
+#include "js/Realm.h"
+#ifdef MOZ_MEMORY
+#  include "mozmemory.h"
+#endif
 #include "nsDocShell.h"
 #include "nsDocShellLoadState.h"
 #include "nsDragServiceProxy.h"
@@ -357,6 +366,7 @@ BrowserChild::BrowserChild(ContentChild* aManager, const TabId& aTabId,
       mSkipKeyPress(false),
       mShouldSendWebProgressEventsToParent(false),
       mRenderLayers(true),
+      mHibernationSuspended(false),
       mIsPreservingLayers(false),
       mCancelContentJSEpoch(0) {
   // This assertion pins the thread building this BrowserChild to the main
@@ -801,6 +811,7 @@ void BrowserChild::ActorDestroy(ActorDestroyReason why) {
 }
 
 BrowserChild::~BrowserChild() {
+  ColdMemoryCompressor::ThawForOwner(uint64_t(GetTabId()));
   mAnonymousGlobalScopes.Clear();
 
   DestroyWindow();
@@ -3089,10 +3100,14 @@ mozilla::ipc::IPCResult BrowserChild::RecvRenderLayers(const bool& aEnabled,
 
   UpdateVisibility();
 
-  // If we just became visible, try to trigger a paint as soon as possible.
+  // If we just became visible, wake immediately from any hibernation tier
+  // before painting or running script.
   const bool becameVisible = !wasVisible && IsVisible();
   if (!becameVisible) {
     return IPC_OK();
+  }
+  if (mHibernationLevel != 0 || mHibernationSuspended) {
+    ApplyHibernationLevel(0);
   }
 
   nsCOMPtr<nsIDocShell> docShell = do_GetInterface(WebNavigation());
@@ -3129,6 +3144,132 @@ mozilla::ipc::IPCResult BrowserChild::RecvRenderLayers(const bool& aEnabled,
   }
   presShell->SuppressDisplayport(false);
   return IPC_OK();
+}
+
+static bool HasAnyVisibleBrowserChildInProcess() {
+  nsTArray<RefPtr<BrowserChild>> children = BrowserChild::GetBrowserChildren();
+  for (const RefPtr<BrowserChild>& child : children) {
+    if (child && child->IsVisible()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+mozilla::ipc::IPCResult BrowserChild::RecvSetHibernationLevel(
+    const uint32_t& aLevel) {
+  if (aLevel == 0 || IsVisible()) {
+    ApplyHibernationLevel(0);
+  } else {
+    ApplyHibernationLevel(aLevel);
+  }
+  return IPC_OK();
+}
+
+void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
+  const uint64_t ownerId = uint64_t(GetTabId());
+  nsCOMPtr<nsIDocShell> docShell = do_GetInterface(WebNavigation());
+  RefPtr<PresShell> presShell = docShell ? docShell->GetPresShell() : nullptr;
+  RefPtr<Document> doc = presShell ? presShell->GetDocument() : nullptr;
+  nsCOMPtr<nsPIDOMWindowOuter> outer = do_GetInterface(WebNavigation());
+  RefPtr<nsGlobalWindowInner> inner =
+      outer ? nsGlobalWindowInner::Cast(outer->GetCurrentInnerWindow())
+            : nullptr;
+
+  // L0: Active / Wake
+  if (aLevel == 0) {
+    ColdMemoryCompressor::ThawForOwner(ownerId);
+    if (inner) {
+      AutoJSAPI jsapi;
+      if (jsapi.Init(inner)) {
+        JS_SetGCParameter(jsapi.cx(), JSGC_MAX_NURSERY_BYTES,
+                          32 * 1024 * 1024);
+      }
+      if (mHibernationSuspended) {
+        inner->Resume(/* aIncludeSubWindows = */ true);
+        mHibernationSuspended = false;
+      }
+    } else {
+      mHibernationSuspended = false;
+    }
+    if (doc && IsVisible()) {
+      doc->SetLockingImages(true);
+    }
+    mHibernationLevel = 0;
+    return;
+  }
+
+  // L1: Shed-Transient (RDL, TextRuns, RuleTree, decoded image surfaces).
+  if (aLevel >= 1 && mHibernationLevel < 1) {
+    if (presShell) {
+      presShell->ShedTransientState(/* aClearTextRuns = */ true);
+    }
+    if (doc) {
+      doc->DiscardTrackedImages();
+    }
+#ifdef MOZ_MEMORY
+    jemalloc_free_dirty_pages();
+#  ifdef XP_DARWIN
+    jemalloc_purge_freed_pages();
+#  endif
+#endif
+    mHibernationLevel = 1;
+  }
+
+  // L2: Compact & Freeze (suspend background timers, discard unlocked surfaces,
+  // shrink nursery, run unified shrinking/compacting GC + CC, purge allocator).
+  if (aLevel >= 2 && mHibernationLevel < 2) {
+    if (inner && !mHibernationSuspended) {
+      inner->Suspend(/* aIncludeSubWindows = */ true);
+      mHibernationSuspended = true;
+    }
+    if (doc) {
+      doc->DiscardTrackedImages();
+    }
+    const bool allHidden = !HasAnyVisibleBrowserChildInProcess();
+    if (allHidden) {
+      image::SurfaceCache::DiscardAll();
+      if (inner) {
+        AutoJSAPI jsapi;
+        if (jsapi.Init(inner)) {
+          JS_SetGCParameter(jsapi.cx(), JSGC_MAX_NURSERY_BYTES, 256 * 1024);
+        }
+      }
+      nsJSContext::GarbageCollectNow(JS::GCReason::PAGE_HIDE,
+                                     nsJSContext::ShrinkingGC);
+      nsJSContext::CycleCollectNow(CCReason::MEM_PRESSURE);
+      nsJSContext::GarbageCollectNow(JS::GCReason::CC_FINISHED,
+                                     nsJSContext::ShrinkingGC);
+    }
+#ifdef MOZ_MEMORY
+    jemalloc_free_dirty_pages();
+#  ifdef XP_DARWIN
+    jemalloc_purge_freed_pages();
+#  endif
+#endif
+    mHibernationLevel = 2;
+  }
+
+  // L3: Cold-Pack (LZ4-compress large cold ArrayBuffers & Wasm linear memory
+  // >= 64 KiB and immediately drop physical pages back to OS).
+  if (aLevel >= 3 && mHibernationLevel < 3) {
+    if (inner) {
+      AutoJSAPI jsapi;
+      if (jsapi.Init(inner)) {
+        JSContext* cx = jsapi.cx();
+        JS::Realm* realm = JS::GetCurrentRealmOrNull(cx);
+        ColdMemoryCompressor::CompressRealmBuffers(cx, realm, ownerId,
+                                                   64 * 1024);
+      }
+    }
+#ifdef MOZ_MEMORY
+    jemalloc_free_dirty_pages();
+#  ifdef XP_DARWIN
+    jemalloc_purge_freed_pages();
+#  endif
+#endif
+    mHibernationLevel = 3;
+  }
 }
 
 mozilla::ipc::IPCResult BrowserChild::RecvNavigateByKey(

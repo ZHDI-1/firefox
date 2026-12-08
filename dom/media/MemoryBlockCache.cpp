@@ -6,6 +6,7 @@
 
 #include "mozilla/Atomics.h"
 #include "mozilla/ClearOnShutdown.h"
+#include "mozilla/ColdMemoryCompressor.h"
 #include "mozilla/Logging.h"
 #include "mozilla/MemoryBudgetBroker.h"
 #include "mozilla/Services.h"
@@ -52,6 +53,9 @@ MemoryBlockCache::MemoryBlockCache(int64_t aContentLength)
 }
 
 MemoryBlockCache::~MemoryBlockCache() {
+  if (!mBuffer.IsEmpty()) {
+    ColdMemoryCompressor::DiscardRange(mBuffer.Elements(), mBuffer.Length());
+  }
   MOZ_ASSERT(gCombinedSizes >= mBuffer.Length());
   size_t sizes = static_cast<size_t>(gCombinedSizes -= mBuffer.Length());
   LOG("~MemoryBlockCache() - destroying buffer of size {}; combined sizes now "
@@ -133,6 +137,7 @@ void MemoryBlockCache::Flush() {
   MutexAutoLock lock(mMutex);
   const size_t oldLen = mBuffer.Length();
   if (oldLen > 0) {
+    ColdMemoryCompressor::DiscardRange(mBuffer.Elements(), oldLen);
     MOZ_ASSERT(gCombinedSizes >= oldLen);
     gCombinedSizes -= oldLen;
     mBuffer.Clear();
@@ -154,6 +159,7 @@ nsresult MemoryBlockCache::WriteBlock(uint32_t aBlockIndex,
     LOG("WriteBlock() MEMORYBLOCKCACHE_ERRORS='WriteBlockCannotGrow'");
     return NS_ERROR_FAILURE;
   }
+  ColdMemoryCompressor::ThawRange(mBuffer.Elements(), mBuffer.Length());
 
   memcpy(mBuffer.Elements() + offset, aData1.Elements(), aData1.Length());
   if (aData2.Length() > 0) {
@@ -173,6 +179,7 @@ nsresult MemoryBlockCache::Read(int64_t aOffset, uint8_t* aData,
     LOG("Read() MEMORYBLOCKCACHE_ERRORS='ReadOverrun'");
     return NS_ERROR_FAILURE;
   }
+  ColdMemoryCompressor::ThawRange(mBuffer.Elements(), mBuffer.Length());
 
   memcpy(aData, mBuffer.Elements() + aOffset, aLength);
   return NS_OK;

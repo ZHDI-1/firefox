@@ -28,6 +28,7 @@ MOZ_SRC_FILES += [
     "SmartTabGrouping.sys.mjs",
     "Tabbrowser.sys.mjs",
     "TabGroupsToolbarButton.sys.mjs",
+    "TabHibernationManager.sys.mjs",
     "TabMetrics.sys.mjs",
     "TabsList.sys.mjs",
     "TabUnloader.sys.mjs",

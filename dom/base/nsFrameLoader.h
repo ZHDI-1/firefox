@@ -234,6 +234,8 @@ class nsFrameLoader final : public nsStubMutationObserver,
 
   void RequestEpochUpdate(uint32_t aEpoch);
 
+  void SetHibernationLevel(uint32_t aLevel);
+
   void RequestSHistoryUpdate();
 
   MOZ_CAN_RUN_SCRIPT already_AddRefed<Promise> PrintPreview(

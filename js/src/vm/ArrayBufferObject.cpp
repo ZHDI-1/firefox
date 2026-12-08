@@ -31,6 +31,8 @@
 #include "builtin/Number.h"
 #include "gc/Barrier.h"
 #include "gc/Memory.h"
+#include "gc/PublicIterators.h"
+#include "gc/Zone.h"
 #include "jit/InlinableNatives.h"
 #include "js/ArrayBuffer.h"
 #include "js/Conversions.h"
@@ -55,6 +57,7 @@
 #include "wasm/WasmModuleTypes.h"
 #include "wasm/WasmProcess.h"
 
+#include "gc/GC-inl.h"
 #include "gc/GCContext-inl.h"
 #include "gc/Marking-inl.h"
 #include "vm/NativeObject-inl.h"
@@ -1886,6 +1889,103 @@ ArrayBufferObject::FreeInfo* ArrayBufferObject::freeInfo() const {
   return reinterpret_cast<FreeInfo*>(data);
 }
 
+static mozilla::Atomic<JS::ColdBufferLifecycleCallback, mozilla::Relaxed>
+    sColdBufferReleaseCallback(nullptr);
+static mozilla::Atomic<JS::ColdBufferLifecycleCallback, mozilla::Relaxed>
+    sColdBufferTouchCallback(nullptr);
+
+static MOZ_ALWAYS_INLINE void NotifyColdBufferReleased(void* data, size_t len) {
+  if (auto cb = sColdBufferReleaseCallback.load()) {
+    if (data && len >= 32 * 1024) {
+      cb(data, len);
+    }
+  }
+}
+
+static MOZ_ALWAYS_INLINE void NotifyColdBufferTouched(void* data, size_t len) {
+  if (auto cb = sColdBufferTouchCallback.load()) {
+    if (data && len >= 32 * 1024) {
+      cb(data, len);
+    }
+  }
+}
+
+JS_PUBLIC_API void JS::SetColdBufferReleaseCallback(
+    JS::ColdBufferLifecycleCallback cb) {
+  sColdBufferReleaseCallback = cb;
+}
+
+JS_PUBLIC_API void JS::SetColdBufferTouchCallback(
+    JS::ColdBufferLifecycleCallback cb) {
+  sColdBufferTouchCallback = cb;
+}
+
+JS_PUBLIC_API void JS::ForEachColdArrayBuffer(JSContext* cx, JS::Realm* realm,
+                                              size_t minBytes,
+                                              JS::ColdBufferVisitor visitor,
+                                              void* closure) {
+  if (!cx || !visitor) {
+    return;
+  }
+  JSRuntime* rt = cx->runtime();
+  if (rt->gc.isIncrementalGCInProgress()) {
+    return;
+  }
+
+  struct BufferRange {
+    void* data;
+    size_t len;
+  };
+  Vector<BufferRange, 32, SystemAllocPolicy> ranges;
+
+  {
+    JS::AutoCheckCannotGC nogc;
+    auto scanZone = [&](JS::Zone* zone) {
+      if (!zone || zone->isAtomsZone() || zone->isSystemZone()) {
+        return;
+      }
+      for (auto iter = zone->cellIterUnsafe<JSObject>(); !iter.done();
+           iter.next()) {
+        JSObject* obj = iter.get();
+        if (!obj->is<ArrayBufferObject>()) {
+          continue;
+        }
+        auto* ab = &obj->as<ArrayBufferObject>();
+        if (realm && ab->realm() != realm) {
+          continue;
+        }
+        if (ab->isDetached() || ab->isExternal() || ab->isMapped() ||
+            ab->isInlineData() || ab->isNoData() || ab->hasUserOwnedData()) {
+          continue;
+        }
+        if (!ab->isMalloced() && !ab->isWasm()) {
+          continue;
+        }
+        size_t len = ab->byteLength();
+        uint8_t* ptr = ab->dataPointer();
+        if (!ptr || len < minBytes) {
+          continue;
+        }
+        if (!ranges.append(BufferRange{ptr, len})) {
+          break;
+        }
+      }
+    };
+
+    if (realm) {
+      scanZone(realm->zone());
+    } else {
+      for (ZonesIter zone(rt, SkipAtoms); !zone.done(); zone.next()) {
+        scanZone(zone);
+      }
+    }
+  }
+
+  for (const BufferRange& r : ranges) {
+    visitor(r.data, r.len, closure);
+  }
+}
+
 void ArrayBufferObject::releaseData(JS::GCContext* gcx) {
   switch (bufferKind()) {
     case INLINE_DATA:
@@ -1893,6 +1993,7 @@ void ArrayBufferObject::releaseData(JS::GCContext* gcx) {
       break;
     case MALLOCED_ARRAYBUFFER_CONTENTS_ARENA:
     case MALLOCED_UNKNOWN_ARENA:
+      NotifyColdBufferReleased(dataPointer(), byteLength());
       gcx->free_(this, dataPointer(), associatedBytes(),
                  MemoryUse::ArrayBufferContents);
       break;
@@ -1909,6 +2010,7 @@ void ArrayBufferObject::releaseData(JS::GCContext* gcx) {
                             MemoryUse::ArrayBufferContents);
       break;
     case WASM:
+      NotifyColdBufferReleased(dataPointer(), byteLength());
       WasmArrayRawBuffer::Release(dataPointer());
       gcx->removeCellMemory(this, byteLength(), MemoryUse::ArrayBufferContents);
       break;
@@ -2994,6 +3096,7 @@ ArrayBufferObject::createFromWasmObject<ResizableArrayBufferObject>(
 /* static */ uint8_t* ArrayBufferObject::stealMallocedContents(
     JSContext* cx, Handle<ArrayBufferObject*> buffer) {
   CheckStealPreconditions(buffer, cx);
+  NotifyColdBufferTouched(buffer->dataPointer(), buffer->byteLength());
 
   switch (buffer->bufferKind()) {
     case MALLOCED_ARRAYBUFFER_CONTENTS_ARENA:
@@ -3091,6 +3194,7 @@ ArrayBufferObject::extractStructuredCloneContents(
   }
 
   CheckStealPreconditions(buffer, cx);
+  NotifyColdBufferTouched(buffer->dataPointer(), buffer->byteLength());
 
   // We don't yet support extracting the contents of resizable buffers.
   MOZ_ASSERT(!buffer->isResizable(),
@@ -3267,6 +3371,9 @@ void ArrayBufferObject::copyData(ArrayBufferObject* toBuffer, size_t toIndex,
   MOZ_ASSERT(!fromBuffer->isDetached());
   MOZ_ASSERT(fromBuffer->byteLength() >= fromIndex);
   MOZ_ASSERT(fromBuffer->byteLength() >= fromIndex + count);
+
+  NotifyColdBufferTouched(toBuffer->dataPointer(), toBuffer->byteLength());
+  NotifyColdBufferTouched(fromBuffer->dataPointer(), fromBuffer->byteLength());
 
   memcpy(toBuffer->dataPointer() + toIndex,
          fromBuffer->dataPointer() + fromIndex, count);

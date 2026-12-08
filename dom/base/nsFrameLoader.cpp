@@ -3248,6 +3248,26 @@ void nsFrameLoader::RequestEpochUpdate(uint32_t aEpoch) {
   }
 }
 
+void nsFrameLoader::SetHibernationLevel(uint32_t aLevel) {
+  AutoTArray<BrowserParent*, 8> sent;
+  auto notifyBP = [&](BrowserParent* aBP) {
+    if (aBP && !sent.Contains(aBP)) {
+      sent.AppendElement(aBP);
+      (void)aBP->SendSetHibernationLevel(aLevel);
+    }
+  };
+  notifyBP(GetBrowserParent());
+  if (BrowsingContext* root = GetExtantBrowsingContext()) {
+    root->PreOrderWalk([&](BrowsingContext* aBC) {
+      if (auto* canonical = aBC->Canonical()) {
+        if (auto* wgp = canonical->GetCurrentWindowGlobal()) {
+          notifyBP(wgp->GetBrowserParent());
+        }
+      }
+    });
+  }
+}
+
 void nsFrameLoader::RequestSHistoryUpdate() {
   if (mSessionStoreChild) {
     mSessionStoreChild->UpdateSHistoryChanges();

@@ -75,6 +75,13 @@ interface FrameLoader {
   undefined requestEpochUpdate(unsigned long aEpoch);
 
   /**
+   * Transition this tab (and its remote subframes) to a Firefox ULTRA
+   * hibernation tier (0=Active, 1=Shed-Transient, 2=Compact&Freeze,
+   * 3=Cold-Pack).
+   */
+  undefined setHibernationLevel(unsigned long aLevel);
+
+  /**
    * Request a session history update in native sessionStoreListeners.
    */
   undefined requestSHistoryUpdate();

@@ -768,6 +768,10 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
   mozilla::ipc::IPCResult RecvRenderLayers(const bool& aEnabled,
                                            const uint64_t& aEpoch);
 
+  mozilla::ipc::IPCResult RecvSetHibernationLevel(const uint32_t& aLevel);
+
+  void ApplyHibernationLevel(uint32_t aLevel);
+
   mozilla::ipc::IPCResult RecvPreserveLayers(bool);
 
   mozilla::ipc::IPCResult RecvNavigateByKey(const bool& aForward,
@@ -932,6 +936,8 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
 
   // Whether we are rendering to the compositor or not.
   bool mRenderLayers : 1;
+  bool mHibernationSuspended : 1;
+  uint8_t mHibernationLevel = 0;
 
   // Whether we're artificially preserving layers.
   bool mIsPreservingLayers : 1;

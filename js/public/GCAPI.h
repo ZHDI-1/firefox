@@ -1059,6 +1059,24 @@ class JS_PUBLIC_API AutoDisableGenerationalGC {
 extern JS_PUBLIC_API bool IsGenerationalGCEnabled(JSRuntime* rt);
 
 /**
+ * Firefox ULTRA Cold Memory Compression hooks for large background ArrayBuffers
+ * and Wasm linear memories.
+ */
+using ColdBufferVisitor = void (*)(void* data, size_t byteLength,
+                                   void* closure);
+using ColdBufferLifecycleCallback = void (*)(void* data, size_t byteLength);
+
+extern JS_PUBLIC_API void SetColdBufferReleaseCallback(
+    ColdBufferLifecycleCallback cb);
+extern JS_PUBLIC_API void SetColdBufferTouchCallback(
+    ColdBufferLifecycleCallback cb);
+extern JS_PUBLIC_API void ForEachColdArrayBuffer(JSContext* cx,
+                                                 JS::Realm* realm,
+                                                 size_t minBytes,
+                                                 ColdBufferVisitor visitor,
+                                                 void* closure);
+
+/**
  * Pass a subclass of this "abstract" class to callees to require that they
  * never GC. Subclasses can use assertions or the hazard analysis to ensure no
  * GC happens.

@@ -3830,12 +3830,7 @@
 # Only used in fission; in e10s we use 1 always
 - name: dom.ipc.processPrelaunch.fission.number
   type: uint32_t
-#ifdef ANDROID
-  # Bug 1999950: Prelaunch 1 process on Android due to a performance regression.
   value: 1
-#else
-  value: 3
-#endif
   mirror: always
 
 - name: dom.ipc.processPriorityManager.enabled
@@ -7080,7 +7075,22 @@
 # WebContentIsolationStrateg is set to IsolateHighvalue.
 - name: fission.highValue.login.monitor
   type: bool
-  value: @IS_ANDROID@
+  value: true
+  mirror: always
+
+# Firefox ULTRA Risk-Aware Dynamic Process Folding: fold anonymous non-high-value
+# cross-origin subframes (ads/widgets/trackers) into the shared web pool instead
+# of spawning a dedicated OS process per subframe origin.
+- name: fission.ultra.foldAnonymousSubframes
+  type: bool
+  value: true
+  mirror: always
+
+# Firefox ULTRA adaptive soft cap on live isolated content processes. High-value
+# (authenticated/saved-login/COOP+COEP) sites always remain strictly isolated.
+- name: fission.ultra.maxIsolatedProcesses
+  type: uint32_t
+  value: 48
   mirror: always
 
 # If true, do not send blocklisted preference values to the subprocess

@@ -1869,20 +1869,14 @@ pref("dom.ipc.processCount.privilegedabout", 1);
 // to avoid multiple of these content processes
 pref("dom.ipc.processCount.privilegedmozilla", 1);
 
-// Maximum number of isolated content processes per-origin.
-#ifdef ANDROID
+// Maximum number of isolated content processes per-origin (Firefox ULTRA: 1).
 pref("dom.ipc.processCount.webIsolated", 1);
-#else
-pref("dom.ipc.processCount.webIsolated", 4);
-#endif
 
 // For now we allow a single inference process
 pref("dom.ipc.processCount.inference", 1);
 
-// Keep a single privileged about process alive for performance reasons.
-// e.g. we do not want to throw content processes out every time we navigate
-// away from about:newtab.
-pref("dom.ipc.keepProcessesAlive.privilegedabout", 1);
+// Do not pin idle privileged about content processes when unused (Firefox ULTRA).
+pref("dom.ipc.keepProcessesAlive.privilegedabout", 0);
 
 // Disable support for SVG
 pref("svg.disabled", false);

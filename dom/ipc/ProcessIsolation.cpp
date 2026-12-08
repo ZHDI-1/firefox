@@ -11,6 +11,7 @@
 #include "mozilla/ContentPrincipal.h"
 #include "mozilla/ExtensionPolicyService.h"
 #include "mozilla/Logging.h"
+#include "mozilla/MemoryBudgetBroker.h"
 #include "mozilla/NullPrincipal.h"
 #include "mozilla/PermissionManager.h"
 #include "mozilla/Preferences.h"
@@ -503,8 +504,43 @@ static bool ShouldCrossOriginIsolate(nsIChannel* aChannel,
  * If `aTopBC` is nullptr, this is being called to check if a shared or service
  * worker should be isolated.
  */
+static bool IsHighValueSite(nsIPrincipal* aPrincipal) {
+  RefPtr<PermissionManager> perms = PermissionManager::GetInstance();
+  if (NS_WARN_IF(!perms)) {
+    return true;
+  }
+
+  nsCOMPtr<nsIPrincipal> highValuePrincipal =
+      HighValuePermissionPrincipal(aPrincipal);
+  if (NS_WARN_IF(!highValuePrincipal)) {
+    return false;
+  }
+
+  nsCOMPtr<nsIPrincipal> globalHighValuePrincipal =
+      BasePrincipal::Cast(highValuePrincipal)->CloneForcingOriginAttributes({});
+
+  static constexpr std::pair<nsLiteralCString, bool> kHighValuePermissions[] = {
+      {mozilla::dom::kHighValueCOOPPermission, false},
+      {mozilla::dom::kHighValueHasSavedLoginPermission, true},
+      {mozilla::dom::kHighValueIsLoggedInPermission, false},
+  };
+
+  for (const auto& [type, global] : kHighValuePermissions) {
+    nsIPrincipal* principal =
+        global ? globalHighValuePrincipal : highValuePrincipal;
+    uint32_t permission = nsIPermissionManager::UNKNOWN_ACTION;
+    if (NS_SUCCEEDED(perms->TestPermissionFromPrincipal(principal, type,
+                                                        &permission)) &&
+        permission == nsIPermissionManager::ALLOW_ACTION) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool ShouldIsolateSite(nsIPrincipal* aPrincipal,
-                              bool aUseRemoteSubframes) {
+                              bool aUseRemoteSubframes,
+                              bool aIsSubframe = false) {
   // If Fission is disabled, we never want to isolate. We check the toplevel BC
   // if it's available, or the global pref if checking for shared or service
   // workers.
@@ -525,52 +561,41 @@ static bool ShouldIsolateSite(nsIPrincipal* aPrincipal,
               ("Not isolating '%s' as isolation is disabled",
                OriginString(aPrincipal).get()));
       return false;
-    case WebContentIsolationStrategy::IsolateEverything:
+    case WebContentIsolationStrategy::IsolateEverything: {
+      // Firefox ULTRA Risk-Aware Dynamic Process Folding (Idea 4):
+      // High-value (logged-in, saved-login, COOP) sites always stay strictly
+      // isolated. Anonymous third-party subframes (ads/widgets/trackers) fold
+      // into the bounded SharedWeb pool, and once total live content processes
+      // exceed the soft cap, additional low-risk sites also fold into SharedWeb
+      // so 100+ tab sessions avoid 180+ process fixed-overhead blowup.
+      if (StaticPrefs::fission_ultra_foldAnonymousSubframes() && aIsSubframe &&
+          !IsHighValueSite(aPrincipal)) {
+        MOZ_LOG(gProcessIsolationLog, LogLevel::Verbose,
+                ("Folding anonymous subframe '%s' into SharedWeb pool",
+                 OriginString(aPrincipal).get()));
+        return false;
+      }
+      const uint32_t maxIsolated =
+          StaticPrefs::fission_ultra_maxIsolatedProcesses();
+      if (maxIsolated > 0 &&
+          MemoryBudgetBroker::GetLiveContentProcessCount() >= maxIsolated &&
+          !IsHighValueSite(aPrincipal)) {
+        MOZ_LOG(gProcessIsolationLog, LogLevel::Verbose,
+                ("Folding low-risk site '%s' into SharedWeb pool (procs >= %u)",
+                 OriginString(aPrincipal).get(), maxIsolated));
+        return false;
+      }
       MOZ_LOG(gProcessIsolationLog, LogLevel::Verbose,
               ("Isolating '%s' as isolation is enabled for all sites",
                OriginString(aPrincipal).get()));
       return true;
+    }
     case WebContentIsolationStrategy::IsolateHighValue: {
-      RefPtr<PermissionManager> perms = PermissionManager::GetInstance();
-      if (NS_WARN_IF(!perms)) {
-        // If we somehow have no permission manager, fall back to the safest
-        // option, and try to isolate.
-        MOZ_ASSERT_UNREACHABLE("Permission manager is missing");
-        return true;
-      }
-
-      nsCOMPtr<nsIPrincipal> highValuePrincipal =
-          HighValuePermissionPrincipal(aPrincipal);
-      if (NS_WARN_IF(!highValuePrincipal)) {
+      if (IsHighValueSite(aPrincipal)) {
         MOZ_LOG(gProcessIsolationLog, LogLevel::Verbose,
-                ("Not isolating '%s' as it cannot be high-value",
+                ("Isolating '%s' due to high-value permission",
                  OriginString(aPrincipal).get()));
-        return false;
-      }
-
-      nsCOMPtr<nsIPrincipal> globalHighValuePrincipal =
-          BasePrincipal::Cast(highValuePrincipal)
-              ->CloneForcingOriginAttributes({});
-
-      static constexpr std::pair<nsLiteralCString, bool>
-          kHighValuePermissions[] = {
-              {mozilla::dom::kHighValueCOOPPermission, false},
-              {mozilla::dom::kHighValueHasSavedLoginPermission, true},
-              {mozilla::dom::kHighValueIsLoggedInPermission, false},
-          };
-
-      for (const auto& [type, global] : kHighValuePermissions) {
-        nsIPrincipal* principal =
-            global ? globalHighValuePrincipal : highValuePrincipal;
-        uint32_t permission = nsIPermissionManager::UNKNOWN_ACTION;
-        if (NS_SUCCEEDED(perms->TestPermissionFromPrincipal(principal, type,
-                                                            &permission)) &&
-            permission == nsIPermissionManager::ALLOW_ACTION) {
-          MOZ_LOG(gProcessIsolationLog, LogLevel::Verbose,
-                  ("Isolating '%s' due to high-value permission '%s'",
-                   OriginString(aPrincipal).get(), type.get()));
-          return true;
-        }
+        return true;
       }
       MOZ_LOG(gProcessIsolationLog, LogLevel::Verbose,
               ("Not isolating '%s' as it is not high-value",
@@ -1096,8 +1121,10 @@ Result<NavigationIsolationOptions, nsresult> IsolationOptionsForNavigation(
     options.mRemoteType = options.mRemoteType.WithDisableJit(true);
   }
 
+  const bool isSubframe = aParentWindow != nullptr;
   if (options.mShouldCrossOriginIsolate ||
-      ShouldIsolateSite(resultOrPrecursor, aTopBC->UseRemoteSubframes())) {
+      ShouldIsolateSite(resultOrPrecursor, aTopBC->UseRemoteSubframes(),
+                        isSubframe)) {
     options.mRemoteType = options.mRemoteType.WithSiteOrigin(
         siteOriginNoSuffix, options.mShouldCrossOriginIsolate
                                 ? RemoteType::Kind::WebCoopCoep

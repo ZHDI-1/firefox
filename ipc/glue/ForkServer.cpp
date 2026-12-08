@@ -76,6 +76,11 @@ ForkServer::ForkServer(int* aArgc, char*** aArgv) : mArgc(aArgc), mArgv(aArgv) {
  */
 static void ForkServerPreload(int& aArgc, char** aArgv) {
   Omnijar::ChildProcessInit(aArgc, aArgv);
+  // Firefox ULTRA (Idea 9 / Refactor 3): Pre-initialize read-only GRE and APP
+  // Omnijar central-directory readers before fork() so forked content processes
+  // share these read-only tables via copy-on-write pages.
+  (void)Omnijar::GetReader(Omnijar::GRE);
+  (void)Omnijar::GetReader(Omnijar::APP);
 #if defined(XP_OPENBSD)
   char binaryPath[MAXPATHLEN];
   nsresult rv = mozilla::BinaryPath::Get(binaryPath);

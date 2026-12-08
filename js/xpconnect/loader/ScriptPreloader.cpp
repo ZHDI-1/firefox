@@ -47,13 +47,15 @@
 #include "js/experimental/JSStencil.h"      // JS::Stencil, JS::DecodeStencil
 #include "js/Transcoding.h"
 
-#if defined(XP_LINUX)
+#if defined(XP_LINUX) || defined(XP_DARWIN)
 #  include <sys/mman.h>
+#  if defined(XP_LINUX)
 // MADV_COLD was added in Linux 5.4 / Android API 30; define it for older SDKs
 // so we can call madvise() unconditionally (the kernel will return EINVAL and
 // we ignore it).
-#  ifndef MADV_COLD
-#    define MADV_COLD 20
+#    ifndef MADV_COLD
+#      define MADV_COLD 20
+#    endif
 #  endif
 #endif
 
@@ -383,6 +385,11 @@ nsresult ScriptPreloader::Observe(nsISupports* subject, const char* topic,
       uint8_t* ptr = const_cast<uint8_t*>(mCacheData->get<uint8_t>().get());
       (void)madvise(ptr, mCacheData->size(), MADV_COLD);
     }
+#elif defined(XP_DARWIN)
+    if (mCacheData->initialized()) {
+      uint8_t* ptr = const_cast<uint8_t*>(mCacheData->get<uint8_t>().get());
+      (void)madvise(ptr, mCacheData->size(), MADV_DONTNEED);
+    }
 #endif
 
     StartCacheWriteIfReady();
@@ -435,6 +442,21 @@ void ScriptPreloader::FinishContentStartup() {
   if (mChildActor) {
     mChildActor->SendScriptsAndFinalize(mScripts);
   }
+
+  // Firefox ULTRA (Idea 9 / Refactor 3): Release clean startup script cache
+  // pages in every content process once startup completes so N content
+  // processes do not retain private/resident copies of startup bytecode.
+#if defined(XP_LINUX)
+  if (mCacheData && mCacheData->initialized()) {
+    uint8_t* ptr = const_cast<uint8_t*>(mCacheData->get<uint8_t>().get());
+    (void)madvise(ptr, mCacheData->size(), MADV_COLD);
+  }
+#elif defined(XP_DARWIN)
+  if (mCacheData && mCacheData->initialized()) {
+    uint8_t* ptr = const_cast<uint8_t*>(mCacheData->get<uint8_t>().get());
+    (void)madvise(ptr, mCacheData->size(), MADV_DONTNEED);
+  }
+#endif
 
 #ifdef XP_WIN
   // Record the amount of USS at startup. This is Windows-only for now,

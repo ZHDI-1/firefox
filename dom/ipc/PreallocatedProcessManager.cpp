@@ -7,6 +7,7 @@
 #include "ProcessPriorityManager.h"
 #include "mozilla/AppShutdown.h"
 #include "mozilla/ClearOnShutdown.h"
+#include "mozilla/MemoryBudgetBroker.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/ProfilerMarkers.h"
 #include "mozilla/StaticPrefs_dom.h"
@@ -260,6 +261,14 @@ void PreallocatedProcessManagerImpl::RemoveBlocker(ContentParent* aParent) {
 }
 
 bool PreallocatedProcessManagerImpl::CanAllocate() {
+  // Zero-idle preallocation (Firefox ULTRA): stop prelaunching spare content
+  // processes once a session already has >= 16 live content processes or any
+  // memory pressure is detected.
+  if (MemoryBudgetBroker::GetLiveContentProcessCount() >= 16 ||
+      MemoryBudgetBroker::GetPressureLevel() >=
+          MemoryBudgetBroker::PressureLevel::Elevated) {
+    return false;
+  }
   return IsEnabled() && sNumBlockers == 0 &&
          mPreallocatedProcesses.Length() < mNumberPreallocs && !IsShutdown() &&
          (FissionAutostart() || !ContentParent::IsMaxProcessCountReached(

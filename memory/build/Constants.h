@@ -71,6 +71,8 @@
 static constexpr size_t kMinQuantumClass = 16;
 static constexpr size_t kMinQuantumWideClass = 512;
 static constexpr size_t kMinSubPageClass = 4_KiB;
+static constexpr size_t kSubPageStep = 2_KiB;
+static constexpr size_t kSubPageStepMask = kSubPageStep - 1;
 
 // Amount (quantum) separating quantum-spaced size classes.
 static constexpr size_t kQuantum = 16;

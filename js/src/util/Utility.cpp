@@ -98,13 +98,14 @@ JS_PUBLIC_DATA arena_id_t js::StringBufferArena;
 
 void js::InitMallocAllocator() {
   arena_params_t mallocArenaParams;
-  mallocArenaParams.mMaxDirtyIncreaseOverride = 5;
+  // Lower dirty-page override from +5 (4 MiB x 4 arenas) to +2 (512 KiB x 4).
+  mallocArenaParams.mMaxDirtyIncreaseOverride = 2;
   mallocArenaParams.mLabel = "JS malloc";
   MallocArena = moz_create_arena_with_params(&mallocArenaParams);
   BackgroundMallocArena = moz_create_arena_with_params(&mallocArenaParams);
 
   arena_params_t params;
-  params.mMaxDirtyIncreaseOverride = 5;
+  params.mMaxDirtyIncreaseOverride = 2;
   params.mFlags |= ARENA_FLAG_RANDOMIZE_SMALL_ENABLED;
   params.mLabel = "Array buffer contents";
   ArrayBufferContentsArena = moz_create_arena_with_params(&params);

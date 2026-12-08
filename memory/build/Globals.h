@@ -130,8 +130,8 @@ void DefineGlobals();
 #define QUANTUM_WIDE_CEILING(a) \
   (((a) + (kQuantumWideMask)) & ~(kQuantumWideMask))
 
-// Return the smallest sub page-size  that is >= a.
-#define SUBPAGE_CEILING(a) (std::bit_ceil(a))
+// Return the smallest sub page-size (2 KiB spaced) that is >= a.
+#define SUBPAGE_CEILING(a) (((a) + (kSubPageStepMask)) & ~(kSubPageStepMask))
 
 // Number of all the small-allocated classes
 #define NUM_SMALL_CLASSES \

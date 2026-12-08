@@ -41,9 +41,9 @@ using namespace mozilla;
 static constexpr size_t kSuperblockSize = 1024 * 1024;
 // Each entry in the page-owner table covers 4 KiB on every platform.
 static constexpr size_t kPageMapGranularity = 4096;
-static constexpr size_t kMinSlotsPerSlab = 8;
+static constexpr size_t kMinSlotsPerSlab = 4;
 static constexpr size_t kAlignment = 8;
-static constexpr uint32_t kPurgeIntervalMs = 10000;
+static constexpr uint32_t kPurgeIntervalMs = 4000;
 
 static size_t ArenaPageSize() {
   const size_t size = std::max(kPageMapGranularity, size_t(PR_GetPageSize()));

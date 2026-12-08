@@ -32,7 +32,9 @@ class DOMArena {
     nsCString label = PromiseFlatCString("DOMArena "_ns + aLabel);
 
     arena_params_t params;
-    params.mMaxDirtyIncreaseOverride = 7;
+    // Lower dirty-page override from +7 (16 MiB/DocGroup) to +3 (1 MiB) so
+    // multiple DocGroups do not pin tens of MiB of dirty pages.
+    params.mMaxDirtyIncreaseOverride = 3;
     params.mFlags = ARENA_FLAG_THREAD_MAIN_THREAD_ONLY;
     params.mLabel = label.get();
     mArenaId = moz_create_arena_with_params(&params);

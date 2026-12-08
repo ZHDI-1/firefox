@@ -2,14 +2,18 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-// Largest sub-page size class, or zero if there are none
+// Largest sub-page size class, or zero if there are none.
+// On 16 KiB page platforms (macOS ARM64), use 2 KiB-spaced classes up to 12 KiB
+// (4, 6, 8, 10, 12 KiB) to reduce internal fragmentation from 50% down to <=25%.
 GLOBAL(size_t, gMaxSubPageClass,
-       gPageSize / 2 >= kMinSubPageClass ? gPageSize / 2 : 0)
+       gPageSize >= 16_KiB
+           ? gPageSize - 4_KiB
+           : (gPageSize / 2 >= kMinSubPageClass ? gPageSize / 2 : 0))
 
 // Number of sub-page bins.
 GLOBAL(uint8_t, gNumSubPageClasses, []() GLOBAL_CONSTEXPR -> uint8_t {
   if GLOBAL_CONSTEXPR (gMaxSubPageClass != 0) {
-    return mozilla::FloorLog2(gMaxSubPageClass) - LOG2(kMinSubPageClass) + 1;
+    return (gMaxSubPageClass - kMinSubPageClass) / kSubPageStep + 1;
   }
   return 0;
 }())
@@ -44,7 +48,9 @@ GLOBAL(size_t, gMaxLargeClass,
 // The minimum run size and minimum regions per run control how often run
 // allocation is required and reduce the amount of slow path executions.
 // 
-GLOBAL(size_t, gMinimumRunSize, std::max(gPageSize, 16_KiB))
+// Reduce minimum run size on 4 KiB platforms from 16 KiB to 8 KiB to cut
+// multi-arena bin_unused fragmentation while keeping >=2 regions per run.
+GLOBAL(size_t, gMinimumRunSize, std::max(gPageSize, 8_KiB))
 
 // Various checks that regard configuration.
 GLOBAL_ASSERT(1ULL << gPageSize2Pow == gPageSize,

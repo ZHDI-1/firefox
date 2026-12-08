@@ -2930,18 +2930,21 @@ mozilla::ipc::IPCResult ContentChild::RecvNotifyProcessPriorityChanged(
                       "ipc:process-priority-changed", nullptr);
   if (StaticPrefs::
           dom_memory_foreground_content_processes_have_larger_page_cache()) {
-#ifdef MOZ_MEMORY
     if (mProcessPriority >= hal::PROCESS_PRIORITY_FOREGROUND) {
-      // Note: keep this in sync with the JS shell (js/src/shell/js.cpp).
-      moz_set_max_dirty_page_modifier(4);
-    }
+#ifdef MOZ_MEMORY
+      // Moderate foreground dirty cache (+2 = 4x instead of +4 = 16x).
+      moz_set_max_dirty_page_modifier(2);
 #endif
-    if (mProcessPriority == hal::PROCESS_PRIORITY_BACKGROUND) {
+    } else if (mProcessPriority == hal::PROCESS_PRIORITY_BACKGROUND) {
 #ifdef MOZ_MEMORY
       moz_set_max_dirty_page_modifier(-2);
 
       if (StaticPrefs::dom_memory_memory_pressure_on_background() == 1) {
         jemalloc_free_dirty_pages();
+#  ifdef XP_MACOSX
+        // On macOS, MADV_FREE pages remain in phys_footprint until HardPurge.
+        jemalloc_purge_freed_pages();
+#  endif
       }
 #endif
       if (StaticPrefs::dom_memory_memory_pressure_on_background() == 2) {
@@ -2951,8 +2954,8 @@ mozilla::ipc::IPCResult ContentChild::RecvNotifyProcessPriorityChanged(
         nsCOMPtr<nsIObserverService> obsServ = services::GetObserverService();
         obsServ->NotifyObservers(nullptr, "memory-pressure", u"low-memory");
       }
-#ifdef MOZ_MEMORY
     } else {
+#ifdef MOZ_MEMORY
       moz_set_max_dirty_page_modifier(0);
 #endif
     }

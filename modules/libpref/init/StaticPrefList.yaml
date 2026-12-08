@@ -4142,7 +4142,7 @@
 # 3 trigger memory-pressure/low-memory
 - name: dom.memory.memory_pressure_on_background
   type: uint32_t
-  value: 0
+  value: 1
   mirror: always
 
 # Enable meta-viewport support in remote APZ-enabled frames.

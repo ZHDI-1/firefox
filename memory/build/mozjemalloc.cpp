@@ -2286,7 +2286,7 @@ void* arena_t::MallocSmall(size_t aSize, bool aZero) {
       break;
     case SizeClass::SubPage:
       bin = &mBins[kNumQuantumClasses + kNumQuantumWideClasses +
-                   (FloorLog2(aSize) - LOG2(kMinSubPageClass))];
+                   ((aSize - kMinSubPageClass) / kSubPageStep)];
       break;
     default:
       MOZ_MAKE_COMPILER_ASSUME_IS_UNREACHABLE("Unexpected size class type");

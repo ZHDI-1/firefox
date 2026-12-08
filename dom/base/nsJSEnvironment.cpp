@@ -59,6 +59,7 @@
 #include "mozilla/EventStateManager.h"
 #include "mozilla/Logging.h"
 #include "mozilla/MainThreadIdlePeriod.h"
+#include "mozilla/MemoryBudgetBroker.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/ProfilerLabels.h"
@@ -1242,6 +1243,20 @@ void nsJSContext::EndCycleCollectionCallback(
             StaticPrefs::javascript_options_gc_delay()) > kMaxICCDuration,
         "A max duration ICC shouldn't reduce GC delay to 0");
 
+    // Dynamically sync content process JS GC allocation threshold to the live
+    // global MemoryBudgetBroker whenever fleet size or pressure changes.
+    if (!XRE_IsParentProcess()) {
+      static uint32_t sLastBudgetGen = 0;
+      uint32_t gen = MemoryBudgetBroker::GetGeneration();
+      if (gen != sLastBudgetGen) {
+        sLastBudgetGen = gen;
+        if (CycleCollectedJSContext* ccx = CycleCollectedJSContext::Get()) {
+          JS_SetGCParameter(ccx->Context(), JSGC_ALLOCATION_THRESHOLD,
+                            MemoryBudgetBroker::GetJSAllocThresholdMB());
+        }
+      }
+    }
+
     TimeDuration delay;
     if (sScheduler->PreferFasterCollection() || aResults.mFreedGCed > 0 ||
         aResults.mFreedRefCounted > 0) {
@@ -1439,17 +1454,27 @@ void nsJSContext::MaybePokeGC() {
   // whether an eager major GC is needed.
 }
 
-void nsJSContext::DoLowMemoryGC() {
-  if (sShuttingDown) {
+// static
+void nsJSContext::RunUnifiedDomJsSweep(JS::GCReason aReason) {
+  if (sShuttingDown || !NS_IsMainThread()) {
     return;
   }
-  nsJSContext::GarbageCollectNow(JS::GCReason::MEM_PRESSURE,
-                                 nsJSContext::ShrinkingGC);
+  nsJSContext::GarbageCollectNow(aReason, nsJSContext::ShrinkingGC);
   nsJSContext::CycleCollectNow(CCReason::MEM_PRESSURE);
   if (sScheduler->NeedsGCAfterCC()) {
-    nsJSContext::GarbageCollectNow(JS::GCReason::MEM_PRESSURE,
+    nsJSContext::GarbageCollectNow(JS::GCReason::CC_FINISHED,
                                    nsJSContext::ShrinkingGC);
   }
+#if defined(MOZ_MEMORY)
+  jemalloc_free_dirty_pages();
+#  if defined(XP_DARWIN)
+  jemalloc_purge_freed_pages();
+#  endif
+#endif
+}
+
+void nsJSContext::DoLowMemoryGC() {
+  RunUnifiedDomJsSweep(JS::GCReason::MEM_PRESSURE);
 }
 
 // static
@@ -2000,6 +2025,18 @@ void nsJSContext::EnsureStatics() {
   obs->AddObserver(observer, "quit-application", false);
   obs->AddObserver(observer, NS_XPCOM_SHUTDOWN_OBSERVER_ID, false);
   obs->AddObserver(observer, "content-child-will-shutdown", false);
+
+  // Firefox ULTRA (Idea 10): Parent chrome process slimming — apply tighter
+  // JS heap thresholds and nursery limit so chrome UI never balloons to ~1 GiB.
+  if (XRE_IsParentProcess()) {
+    if (CycleCollectedJSContext* ccx = CycleCollectedJSContext::Get()) {
+      JSContext* cx = ccx->Context();
+      JS_SetGCParameter(cx, JSGC_ALLOCATION_THRESHOLD, 8);
+      JS_SetGCParameter(cx, JSGC_MALLOC_THRESHOLD_BASE, 12);
+      JS_SetGCParameter(cx, JSGC_MAX_NURSERY_BYTES, 8 * 1024 * 1024);
+      JS_SetGCParameter(cx, JSGC_HIGH_FREQUENCY_SMALL_HEAP_GROWTH, 150);
+    }
+  }
 
   sIsInitialized = true;
 }

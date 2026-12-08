@@ -15,6 +15,7 @@
 #include "SourceBufferTask.h"
 #include "WebMDemuxer.h"
 #include "mozilla/ErrorResult.h"
+#include "mozilla/MemoryBudgetBroker.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/ProfilerLabels.h"
 #include "mozilla/ProfilerMarkers.h"
@@ -141,9 +142,9 @@ TrackBuffersManager::TrackBuffersManager(MediaSourceDecoder* aParentDecoder,
           false /* strict */)),
       mAbstractMainThread(aParentDecoder->AbstractMainThread()),
       mVideoEvictionThreshold(Preferences::GetUint(
-          "media.mediasource.eviction_threshold.video", 150 * 1024 * 1024)),
+          "media.mediasource.eviction_threshold.video", 32 * 1024 * 1024)),
       mAudioEvictionThreshold(Preferences::GetUint(
-          "media.mediasource.eviction_threshold.audio", 20 * 1024 * 1024)),
+          "media.mediasource.eviction_threshold.audio", 8 * 1024 * 1024)),
       mEvictionBufferWatermarkRatio(0.9),
       mEvictionState(EvictionState::NO_EVICTION_NEEDED),
       mMutex("TrackBuffersManager"),
@@ -601,11 +602,14 @@ void TrackBuffersManager::CompleteResetParserState() {
 int64_t TrackBuffersManager::EvictionThreshold(
     TrackInfo::TrackType aType) const {
   MOZ_ASSERT(aType != TrackInfo::kTextTrack);
-  if (aType == TrackInfo::kVideoTrack ||
-      (aType == TrackInfo::kUndefinedTrack && HasVideo())) {
-    return mVideoEvictionThreshold;
-  }
-  return mAudioEvictionThreshold;
+  const int64_t base =
+      (aType == TrackInfo::kVideoTrack ||
+       (aType == TrackInfo::kUndefinedTrack && HasVideo()))
+          ? mVideoEvictionThreshold
+          : mAudioEvictionThreshold;
+  const uint32_t scale = MemoryBudgetBroker::GetScalePermille();
+  const int64_t scaled = (base * int64_t(scale)) / 1000;
+  return std::max<int64_t>(scaled, 2 * 1024 * 1024);
 }
 
 void TrackBuffersManager::DoEvictData(const TimeUnit& aPlaybackTime,

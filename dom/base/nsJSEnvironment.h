@@ -62,6 +62,11 @@ class nsJSContext : public nsIScriptContext {
   static void GarbageCollectNow(JS::GCReason reason,
                                 IsShrinking aShrinking = NonShrinkingGC);
 
+  // Firefox ULTRA (Refactor 1): Single-pass unified DOM<->JS reclamation
+  // (Shrinking GC -> synchronous CC -> follow-up zonal sweep -> allocator
+  // dirty/freed page purge) eliminating multi-second GC/CC ping-pong.
+  static void RunUnifiedDomJsSweep(JS::GCReason aReason);
+
   static void RunIncrementalGCSlice(JS::GCReason aReason,
                                     IsShrinking aShrinking,
                                     JS::SliceBudget& aBudget);

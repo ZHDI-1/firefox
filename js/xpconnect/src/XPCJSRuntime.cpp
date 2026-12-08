@@ -22,6 +22,7 @@
 #include "mozilla/glean/JsXpconnectMetrics.h"
 #include "mozilla/glean/XpcomMetrics.h"
 #include "mozilla/MemoryReporting.h"
+#include "mozilla/MemoryBudgetBroker.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/ProcessHangMonitor.h"
 #include "mozilla/ProfilerLabels.h"
@@ -733,11 +734,15 @@ static size_t CompartmentSizeOfIncludingThisCallback(
 bool XPCJSRuntime::UsefulToMergeZones() const {
   MOZ_ASSERT(NS_IsMainThread());
 
-  // Turns out, actually making this return true often enough makes Windows
-  // mochitest-gl OOM a lot.  Need to figure out what's going on there; see
-  // bug 1277036.
-
-  return false;
+  // Firefox ULTRA (Refactor 1): Re-enable bounded cross-zone merging in content
+  // processes (bounded by nsCycleCollector's kMaxConsecutiveMerged = 3 and
+  // disabled under Critical pressure to avoid Bug 1277036 OOM spikes) so
+  // cross-zone DOM<->JS cycles are reclaimed promptly.
+  if (XRE_IsParentProcess()) {
+    return false;
+  }
+  return MemoryBudgetBroker::GetPressureLevel() <
+         MemoryBudgetBroker::PressureLevel::Critical;
 }
 
 void XPCJSRuntime::TraceAdditionalNativeBlackRoots(JSTracer* trc) {

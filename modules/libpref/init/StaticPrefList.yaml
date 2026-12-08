@@ -12790,14 +12790,14 @@
 # file-backed MediaCache is used.
 - name: media.memory_cache_max_size
   type: uint32_t
-  value: 8192        # Measured in KiB
+  value: 4096        # Measured in KiB (Firefox ULTRA)
   mirror: always
 
 # Don't create more memory-backed MediaCaches if their combined size would go
 # above this absolute size limit.
 - name: media.memory_caches_combined_limit_kb
   type: uint32_t
-  value: 524288
+  value: 131072
   mirror: always
 
 # Don't create more memory-backed MediaCaches if their combined size would go

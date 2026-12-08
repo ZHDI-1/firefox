@@ -3235,11 +3235,7 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
           JS_SetGCParameter(jsapi.cx(), JSGC_MAX_NURSERY_BYTES, 256 * 1024);
         }
       }
-      nsJSContext::GarbageCollectNow(JS::GCReason::PAGE_HIDE,
-                                     nsJSContext::ShrinkingGC);
-      nsJSContext::CycleCollectNow(CCReason::MEM_PRESSURE);
-      nsJSContext::GarbageCollectNow(JS::GCReason::CC_FINISHED,
-                                     nsJSContext::ShrinkingGC);
+      nsJSContext::RunUnifiedDomJsSweep(JS::GCReason::PAGE_HIDE);
     }
 #ifdef MOZ_MEMORY
     jemalloc_free_dirty_pages();

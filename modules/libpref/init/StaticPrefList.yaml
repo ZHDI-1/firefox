@@ -10108,11 +10108,7 @@
 # shrinking GC. Measured in milliseconds.
 - name: javascript.options.compact_on_user_inactive_delay
   type: uint32_t
-#ifdef NIGHTLY_BUILD
   value: 15000
-#else
-  value: 300000
-#endif
   mirror: always
 
 # Use the realm local dom alloc site.
@@ -10342,20 +10338,20 @@
 # The amount of time we wait between a request to GC (due to leaving a page) and doing the actual GC, in ms.
 - name: javascript.options.gc_delay
   type: uint32_t
-  value: 4000
+  value: 2500
   mirror: always
 
 # The amount of time we wait from the first request to GC to actually doing the first GC, in ms.
 - name: javascript.options.gc_delay.first
   type: uint32_t
-  value: 10000
+  value: 5000
   mirror: always
 
 # After doing a zonal GC, wait this much time (in ms) and then do a full GC,
 # unless one is already pending.
 - name: javascript.options.gc_delay.full
   type: uint32_t
-  value: 60000
+  value: 30000
   mirror: always
 
 # Maximum amount of time that should elapse between incremental GC slices, in ms.
@@ -10369,10 +10365,7 @@
 # appropriate pref is set.
 - name: javascript.options.gc_on_memory_pressure
   type: bool
-  # Disable the JS engine's GC on memory pressure on Android for now to continue investigating its
-  # performance impacts and then decide to enable it or not.
-  # See bug 1450787.
-  value: @IS_NOT_ANDROID@
+  value: true
   mirror: always
 
 # We allow at most MIN(max, MAX(NUM_CPUS / cpu_divisor, 1)) concurrent GCs

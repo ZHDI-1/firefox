@@ -35,7 +35,8 @@ Zone* const Zone::NotOnList = reinterpret_cast<Zone*>(1);
 
 ZoneAllocator::ZoneAllocator(JSRuntime* rt, Kind kind)
     : JS::shadow::Zone(rt, rt->gc.marker().tracer(), kind),
-      jitHeapThreshold(size_t(jit::MaxCodeBytesPerProcess * 0.8)) {}
+      jitHeapThreshold(std::min<size_t>(
+          size_t(jit::MaxCodeBytesPerProcess * 0.8), 96 * 1024 * 1024)) {}
 
 ZoneAllocator::~ZoneAllocator() {
 #ifdef DEBUG

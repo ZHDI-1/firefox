@@ -326,6 +326,7 @@ class PropMapTable {
 
   using Set = HashSet<PropMapAndIndex, Hasher, SystemAllocPolicy>;
   Set set_;
+  size_t trackedBackingBytes_ = 0;
 
   void setCacheEntry(PropertyKey key, PropMapAndIndex entry) {
     for (auto& cacheEntry : cacheEntries_) {
@@ -364,6 +365,23 @@ class PropMapTable {
   ~PropMapTable() = default;
 
   uint32_t entryCount() const { return set_.count(); }
+
+  size_t currentBackingBytes() const {
+    return set_.capacity() * (sizeof(PropMapAndIndex) * 2);
+  }
+  size_t trackedBackingBytes() const { return trackedBackingBytes_; }
+  void initTrackedBackingBytes() {
+    trackedBackingBytes_ = currentBackingBytes();
+  }
+  size_t updateTrackedBackingBytes() {
+    size_t now = currentBackingBytes();
+    if (now > trackedBackingBytes_) {
+      size_t delta = now - trackedBackingBytes_;
+      trackedBackingBytes_ = now;
+      return delta;
+    }
+    return 0;
+  }
 
   // This counts the PropMapTable object itself (which must be heap-allocated)
   // and its HashSet.

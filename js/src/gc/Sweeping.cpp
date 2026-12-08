@@ -421,7 +421,7 @@ void GCRuntime::sweepBackgroundThings(ZoneList& zones) {
     //
     // Note we depend on this happening before the BUFFER alloc kinds in
     // BackgroundTrivialFinalizePhase are swept!
-    bool decommit = shouldDecommit() && DecommitEnabled();
+    bool decommit = DecommitEnabled();
     zone->bufferAllocator.sweepForMajorCollection(decommit);
 
     // TODO: The remaining sweeping work can be parallelised between multiple

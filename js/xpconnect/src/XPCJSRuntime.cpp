@@ -931,41 +931,37 @@ void XPCJSRuntime::FinalizeCallback(JS::GCContext* gcx, JSFinalizeStatus status,
       MOZ_ASSERT(!self->mGCIsRunning, "bad state");
       self->mGCIsRunning = true;
 
+      // Recycle unused WrappedNativeTearOffs every 4th GC or on shrinking/
+      // shutdown GCs instead of walking every WrappedNative on every minor/
+      // zonal GC cycle.
+      const bool shouldSweepTearOffs =
+          ((++self->mTearOffSweepCounter & 3) == 0) ||
+          gXPCOMShuttingDown ||
+          !JS::WasIncrementalGC(self->Runtime());
+
       if (CycleCollectedJSContext* ccx = self->GetContext()) {
         const auto* cx = static_cast<const XPCJSContext*>(ccx);
         if (AutoMarkingPtr* roots = cx->mAutoRoots) {
           roots->MarkAfterJSFinalizeAll();
         }
 
-        // Now we are going to recycle any unused WrappedNativeTearoffs.
-        // We do this by iterating all the live callcontexts
-        // and marking the tearoffs in use. And then we
-        // iterate over all the WrappedNative wrappers and sweep their
-        // tearoffs.
-        //
-        // This allows us to perhaps minimize the growth of the
-        // tearoffs. And also makes us not hold references to interfaces
-        // on our wrapped natives that we are not actually using.
-        //
-        // XXX We may decide to not do this on *every* gc cycle.
-
-        XPCCallContext* ccxp = cx->GetCallContext();
-        while (ccxp) {
-          // Deal with the strictness of callcontext that
-          // complains if you ask for a tearoff when
-          // it is in a state where the tearoff could not
-          // possibly be valid.
-          if (ccxp->CanGetTearOff()) {
-            XPCWrappedNativeTearOff* to = ccxp->GetTearOff();
-            if (to) {
-              to->Mark();
+        if (shouldSweepTearOffs) {
+          XPCCallContext* ccxp = cx->GetCallContext();
+          while (ccxp) {
+            if (ccxp->CanGetTearOff()) {
+              XPCWrappedNativeTearOff* to = ccxp->GetTearOff();
+              if (to) {
+                to->Mark();
+              }
             }
+            ccxp = ccxp->GetPrevCallContext();
           }
-          ccxp = ccxp->GetPrevCallContext();
         }
       }
 
-      XPCWrappedNativeScope::SweepAllWrappedNativeTearOffs();
+      if (shouldSweepTearOffs) {
+        XPCWrappedNativeScope::SweepAllWrappedNativeTearOffs();
+      }
 
       // Now we need to kill the 'Dying' XPCWrappedNativeProtos.
       //

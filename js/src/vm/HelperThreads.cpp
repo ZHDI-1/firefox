@@ -1584,7 +1584,7 @@ void GlobalHelperThreadState::createAndSubmitCompressionTasks(
     // If we're starting tasks on a non-shrinking GC, we wait a few major GCs to
     // start compressing in order to avoid immediate compression.
     if (schedule == ScheduleCompressionTask::NonShrinkingGC &&
-        rt->gc.majorGCCount() <= entry.majorGCNumber() + 3) {
+        rt->gc.majorGCCount() <= entry.majorGCNumber() + 1) {
       return false;
     }
 

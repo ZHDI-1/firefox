@@ -345,6 +345,9 @@ bool SharedPropMap::addPropertyInternal(JSContext* cx,
           if (!table->add(cx, id, PropMapAndIndex(map, *mapLength))) {
             return false;
           }
+          if (size_t delta = table->updateTrackedBackingBytes()) {
+            AddCellMemory(map.get(), delta, MemoryUse::PropMapTable);
+          }
         }
       }
       map->initProperty(*mapLength, id, prop);
@@ -413,6 +416,9 @@ bool SharedPropMap::addPropertyInternal(JSContext* cx,
       // these edges are strictly redundant with the |previous| maps).
       gc::PreWriteBarrier(map.get());
       if (table->add(cx, id, PropMapAndIndex(child, 0))) {
+        if (size_t delta = table->updateTrackedBackingBytes()) {
+          AddCellMemory(map.get(), delta, MemoryUse::PropMapTable);
+        }
         map->asLinked()->handOffTableTo(child->asLinked());
       } else {
         cx->recoverFromOutOfMemory();
@@ -485,9 +491,10 @@ void LinkedPropMap::handOffTableTo(LinkedPropMap* next) {
   next->data_.table = data_.table;
   data_.table = nullptr;
 
-  // Note: for tables currently only sizeof(PropMapTable) is tracked.
-  RemoveCellMemory(this, sizeof(PropMapTable), MemoryUse::PropMapTable);
-  AddCellMemory(next, sizeof(PropMapTable), MemoryUse::PropMapTable);
+  size_t totalBytes =
+      sizeof(PropMapTable) + next->data_.table->trackedBackingBytes();
+  RemoveCellMemory(this, totalBytes, MemoryUse::PropMapTable);
+  AddCellMemory(next, totalBytes, MemoryUse::PropMapTable);
 }
 
 void DictionaryPropMap::handOffLastMapStateTo(DictionaryPropMap* newLast) {
@@ -532,6 +539,9 @@ bool DictionaryPropMap::addProperty(JSContext* cx, const JSClass* clasp,
       if (!table->add(cx, id, PropMapAndIndex(map, *mapLength))) {
         return false;
       }
+      if (size_t delta = table->updateTrackedBackingBytes()) {
+        AddCellMemory(map.get(), delta, MemoryUse::PropMapTable);
+      }
     }
     map->initProperty(*mapLength, id, prop);
     *mapLength += 1;
@@ -547,6 +557,9 @@ bool DictionaryPropMap::addProperty(JSContext* cx, const JSClass* clasp,
   if (PropMapTable* table = map->asLinked()->maybeTable(nogc)) {
     if (!table->add(cx, id, PropMapAndIndex(newMap, 0))) {
       return false;
+    }
+    if (size_t delta = table->updateTrackedBackingBytes()) {
+      AddCellMemory(map.get(), delta, MemoryUse::PropMapTable);
     }
   }
 
@@ -876,6 +889,9 @@ void SharedPropMap::removeChild(JS::GCContext* gcx, SharedPropMap* child) {
 
 void LinkedPropMap::purgeTable(JS::GCContext* gcx) {
   MOZ_ASSERT(hasTable());
+  if (size_t extra = data_.table->trackedBackingBytes()) {
+    gcx->removeCellMemory(this, extra, MemoryUse::PropMapTable);
+  }
   gcx->delete_(this, data_.table, MemoryUse::PropMapTable);
   data_.table = nullptr;
 }
@@ -995,10 +1011,10 @@ bool LinkedPropMap::createTable(JSContext* cx) {
     return false;
   }
 
+  table->initTrackedBackingBytes();
+  size_t totalBytes = sizeof(PropMapTable) + table->trackedBackingBytes();
   data_.table = table.release();
-  // TODO: The contents of PropMapTable is not currently tracked, only the
-  // object itself.
-  AddCellMemory(this, sizeof(PropMapTable), MemoryUse::PropMapTable);
+  AddCellMemory(this, totalBytes, MemoryUse::PropMapTable);
   return true;
 }
 

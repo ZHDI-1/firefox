@@ -1243,9 +1243,11 @@ void nsJSContext::EndCycleCollectionCallback(
         "A max duration ICC shouldn't reduce GC delay to 0");
 
     TimeDuration delay;
-    if (sScheduler->PreferFasterCollection()) {
-      // If we collected lots of objects, trigger the next GC sooner so that
-      // GC can cut JS-to-native edges and native objects can be then deleted.
+    if (sScheduler->PreferFasterCollection() || aResults.mFreedGCed > 0 ||
+        aResults.mFreedRefCounted > 0) {
+      // If we collected cycles or lots of objects, trigger the next GC sooner
+      // so GC can immediately cut JS-to-native edges and release backing memory
+      // without multi-second ping-pong delays.
       delay = TimeDuration::FromMilliseconds(
           StaticPrefs::javascript_options_gc_delay_interslice());
     } else {

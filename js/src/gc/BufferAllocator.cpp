@@ -859,7 +859,7 @@ void BufferAllocator::free(void* alloc) {
     return;
   }
 
-  // Can't free small allocations.
+  freeSmall(alloc);
 }
 
 /* static */
@@ -3109,6 +3109,81 @@ void BufferAllocator::rebuildFreeLists(BufferChunk* chunk) {
   sweepChunk(chunk, SweepKind::RebuildFreeLists, false);
 }
 
+void BufferAllocator::freeSmall(void* alloc) {
+  BufferChunk* chunk = BufferChunk::from(alloc);
+  MOZ_ASSERT(chunk->zone == zone);
+  MOZ_ASSERT(chunk->isSmallBufferRegion(alloc));
+
+  if (!canModifyAllocations(chunk)) {
+    return;
+  }
+
+  SmallBufferRegion* smallRegion = SmallBufferRegion::from(alloc);
+  size_t bytes = smallRegion->allocBytes(alloc);
+  PoisonAlloc(alloc, JS_FREED_BUFFER_PATTERN, bytes,
+              MemCheckKind::MakeUndefined);
+
+  // Small buffer heap size is accounted at the 16 KiB SmallBufferRegion level,
+  // not per individual small allocation.
+  smallRegion->setUnmarked(alloc);
+  smallRegion->setDeallocated(alloc, bytes);
+
+  ChunkLists* availableChunks = getChunkAvailableLists(chunk);
+  size_t oldChunkSizeClass = SIZE_MAX;
+  if (availableChunks) {
+    oldChunkSizeClass = chunk->sizeClassForAvailableLists();
+  }
+
+  FreeLists* freeLists = getChunkFreeLists(chunk);
+
+  uintptr_t regionBase = uintptr_t(smallRegion);
+  uintptr_t startOffset = uintptr_t(alloc) - regionBase;
+  uintptr_t endOffset = startOffset + bytes;
+
+  // Determine the full coalesced free range [spanStartOffset, spanEndOffset).
+  uintptr_t spanStartOffset = FirstSmallAllocOffset;
+  if (startOffset > FirstSmallAllocOffset) {
+    size_t prevOff = smallRegion->findPrevAllocated(startOffset);
+    if (prevOff != SmallRegionSize) {
+      const void* prevAlloc = smallRegion->ptrFromOffset(prevOff);
+      spanStartOffset = prevOff + smallRegion->allocBytes(prevAlloc);
+    }
+  }
+  size_t precGapBytes = startOffset - spanStartOffset;
+  if (precGapBytes >= MinFreeRegionSize) {
+    FreeRegion* precRegion = FreeRegion::fromEndAddr(regionBase + startOffset);
+    MOZ_ASSERT(precRegion->startAddr == regionBase + spanStartOffset);
+    if (freeLists) {
+      size_t sizeClass =
+          SizeClassForFreeRegion(precRegion->size(), SizeKind::Small);
+      freeLists->remove(sizeClass, precRegion);
+    }
+  }
+
+  size_t spanEndOffset = endOffset == SmallRegionSize
+                             ? SmallRegionSize
+                             : smallRegion->findNextAllocated(endOffset);
+  size_t followGapBytes = spanEndOffset - endOffset;
+  uintptr_t newStartAddr = regionBase + spanStartOffset;
+  if (followGapBytes >= MinFreeRegionSize) {
+    FreeRegion* followRegion =
+        FreeRegion::fromEndAddr(regionBase + spanEndOffset);
+    MOZ_ASSERT(followRegion->startAddr == regionBase + endOffset);
+    updateFreeRegionStart(freeLists, followRegion, newStartAddr,
+                          SizeKind::Small);
+  } else {
+    size_t spanBytes = spanEndOffset - spanStartOffset;
+    FreeRegion* region = FreeRegion::create(newStartAddr, spanBytes, false);
+    if (region && freeLists) {
+      freeLists->pushFront(region, SizeKind::Small);
+    }
+  }
+
+  if (availableChunks) {
+    maybeUpdateAvailableLists(availableChunks, chunk, oldChunkSizeClass);
+  }
+}
+
 void BufferAllocator::freeMedium(void* alloc) {
   // Free a medium sized allocation. This coalesces the free space with any
   // neighboring free regions. Coalescing is necessary for resize to work
@@ -3307,9 +3382,6 @@ void BufferAllocator::updateFreeRegionStart(FreeLists* freeLists,
                                             uintptr_t newStart, SizeKind kind) {
   MOZ_ASSERT((newStart & ~ChunkMask) == (uintptr_t(region) & ~ChunkMask));
   MOZ_ASSERT(region->startAddr != newStart);
-
-  // TODO: Support realloc for small regions.
-  MOZ_ASSERT(kind == SizeKind::Medium);
 
   size_t oldSize = region->size();
   region->startAddr = newStart;

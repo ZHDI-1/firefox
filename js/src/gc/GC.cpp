@@ -2044,16 +2044,26 @@ static bool DiscardedCodeRecently(Realm* realm, const TimeStamp& currentTime) {
 }
 
 bool GCRuntime::shouldCompact() {
-  // Compact on shrinking GC if enabled.  Skip compacting in incremental GCs
-  // if we are currently animating, unless the user is inactive or we're
-  // responding to memory pressure.
+  // Compact on shrinking GC or idle/background full GCs if enabled.
+  // Skip compacting in incremental GCs if we are currently animating, unless
+  // the user is inactive or we're responding to memory pressure.
 
-  if (!isShrinkingGC() || !isCompactingGCEnabled()) {
+  if (!isCompactingGCEnabled()) {
+    return false;
+  }
+
+  bool eligibleReason = isShrinkingGC() ||
+                        initialReason == JS::GCReason::FULL_GC_TIMER ||
+                        initialReason == JS::GCReason::PAGE_HIDE ||
+                        initialReason == JS::GCReason::USER_INACTIVE ||
+                        initialReason == JS::GCReason::MEM_PRESSURE;
+  if (!eligibleReason) {
     return false;
   }
 
   if (initialReason == JS::GCReason::USER_INACTIVE ||
-      initialReason == JS::GCReason::MEM_PRESSURE) {
+      initialReason == JS::GCReason::MEM_PRESSURE ||
+      initialReason == JS::GCReason::PAGE_HIDE) {
     return true;
   }
 
@@ -2986,9 +2996,9 @@ void GCRuntime::setRealmPreserveJitCodeFlags(Zone* zone,
     return;
   }
 
-  // A shrinking GC is trying to clear out as much as it can, and so we should
-  // not preserve JIT code here!
-  if (isShrinkingGC()) {
+  // A shrinking or compacting GC must discard JIT code so cells can be
+  // relocated and memory reclaimed aggressively.
+  if (isShrinkingGC() || isCompacting) {
     return;
   }
 
@@ -2997,35 +3007,25 @@ void GCRuntime::setRealmPreserveJitCodeFlags(Zone* zone,
     return;
   }
 
-  // If any realm in this zone should preserve its JIT code, we preserve JIT
-  // code for all non-dying realms in the zone.
-  bool preserveCode = false;
+  // Preserve JIT code per-realm rather than zone-wide so one recently-active
+  // realm doesn't keep JIT code alive across idle sibling realms in the zone.
   for (RealmsInZoneIter r(zone); !r.done(); r.next()) {
-    if (shouldRealmPreserveJitCode(r, currentTime)) {
-      preserveCode = true;
-      break;
-    }
-  }
-
-  // Also preserve JIT code if there's a JIT activation for this zone on the
-  // stack.
-  if (!preserveCode) {
-    JSContext* cx = rt->mainContextFromOwnThread();
-    for (jit::JitActivationIterator iter(cx); !iter.done(); ++iter) {
-      if (iter->compartment()->zone() == zone) {
-        preserveCode = true;
-        break;
-      }
-    }
-  }
-
-  if (!preserveCode) {
-    return;
-  }
-
-  for (RealmsInZoneIter r(zone); !r.done(); r.next()) {
-    if (!r->isDyingHint()) {
+    if (!r->isDyingHint() && shouldRealmPreserveJitCode(r, currentTime)) {
       r->jitRealm().setPreservingCode(true);
+    }
+  }
+
+  // Also preserve JIT code for any compartment that currently has a live JIT
+  // activation on the stack.
+  JSContext* cx = rt->mainContextFromOwnThread();
+  for (jit::JitActivationIterator iter(cx); !iter.done(); ++iter) {
+    if (iter->compartment()->zone() == zone) {
+      for (RealmsInCompartmentIter r(iter->compartment()); !r.done();
+           r.next()) {
+        if (!r->isDyingHint()) {
+          r->jitRealm().setPreservingCode(true);
+        }
+      }
     }
   }
 }
@@ -3330,15 +3330,21 @@ void GCRuntime::endPreparePhase() {
     // we're performing a shrinking GC, as too much relazification can cause
     // performance issues when we have to reparse the same functions over and
     // over.
-    if (isShrinkingGC()) {
+    bool shouldTrimColdMetadata =
+        isShrinkingGC() || initialReason == JS::GCReason::USER_INACTIVE ||
+        initialReason == JS::GCReason::PAGE_HIDE ||
+        initialReason == JS::GCReason::MEM_PRESSURE;
+    if (shouldTrimColdMetadata) {
       relazifyFunctionsForShrinkingGC();
       purgePropMapTablesForShrinkingGC();
-      purgeSourceURLsForShrinkingGC();
-      {
-        AutoGCSession commitSession(this, JS::HeapState::Idle);
-        rt->commitPendingWrapperPreservations();
+      if (isShrinkingGC()) {
+        purgeSourceURLsForShrinkingGC();
+        {
+          AutoGCSession commitSession(this, JS::HeapState::Idle);
+          rt->commitPendingWrapperPreservations();
+        }
+        purgePendingWrapperPreservationBuffersForShrinkingGC();
       }
-      purgePendingWrapperPreservationBuffersForShrinkingGC();
     }
 
     if (isShutdownGC()) {

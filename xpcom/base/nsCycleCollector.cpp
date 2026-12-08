@@ -184,6 +184,7 @@
 #include "nsISerialEventTarget.h"
 #include "nsPrintfCString.h"
 #include "nsTArray.h"
+#include "nsTHashMap.h"
 #include "nsThreadUtils.h"
 #include "nsXULAppAPI.h"
 #include "prenv.h"
@@ -201,6 +202,7 @@ struct NurseryPurpleBufferEntry {
 
 #define NURSERY_PURPLE_BUFFER_SIZE 2048
 bool gNurseryPurpleBufferEnabled = true;
+mozilla::Atomic<uint32_t, mozilla::Relaxed> gIncrementalCCActiveCount(0);
 NurseryPurpleBufferEntry gNurseryPurpleBufferEntry[NURSERY_PURPLE_BUFFER_SIZE];
 uint32_t gNurseryPurpleBufferEntryCount = 0;
 
@@ -2991,37 +2993,127 @@ MOZ_NEVER_INLINE static void FloodBlackNode(FloodBlackQueue& aQueue,
              "FloodBlackNode should make aPi black");
 }
 
-// Iterate over the WeakMaps.  If we mark anything while iterating
-// over the WeakMaps, we must iterate over all of the WeakMaps again.
+// Iterate over the WeakMaps.  Use an indexed worklist when there are many
+// WeakMaps to avoid O(W^2) rescanning.
 void nsCycleCollector::ScanWeakMaps(FloodBlackQueue& aQueue) {
-  bool anyChanged;
-  do {
-    anyChanged = false;
-    for (uint32_t i = 0; i < mGraph.mWeakMaps.Length(); i++) {
-      WeakMapping* wm = &mGraph.mWeakMaps[i];
+  const uint32_t count = mGraph.mWeakMaps.Length();
+  if (count <= 64) {
+    bool anyChanged;
+    do {
+      anyChanged = false;
+      for (uint32_t i = 0; i < count; i++) {
+        WeakMapping* wm = &mGraph.mWeakMaps[i];
 
-      // If any of these are null, the original object was marked black.
-      uint32_t mColor = wm->mMap ? wm->mMap->mColor : black;
-      uint32_t kColor = wm->mKey ? wm->mKey->mColor : black;
-      uint32_t kdColor = wm->mKeyDelegate ? wm->mKeyDelegate->mColor : black;
-      uint32_t vColor = wm->mVal ? wm->mVal->mColor : black;
+        // If any of these are null, the original object was marked black.
+        uint32_t mColor = wm->mMap ? wm->mMap->mColor : black;
+        uint32_t kColor = wm->mKey ? wm->mKey->mColor : black;
+        uint32_t kdColor = wm->mKeyDelegate ? wm->mKeyDelegate->mColor : black;
+        uint32_t vColor = wm->mVal ? wm->mVal->mColor : black;
 
-      MOZ_ASSERT(mColor != grey, "Uncolored weak map");
-      MOZ_ASSERT(kColor != grey, "Uncolored weak map key");
-      MOZ_ASSERT(kdColor != grey, "Uncolored weak map key delegate");
-      MOZ_ASSERT(vColor != grey, "Uncolored weak map value");
+        MOZ_ASSERT(mColor != grey, "Uncolored weak map");
+        MOZ_ASSERT(kColor != grey, "Uncolored weak map key");
+        MOZ_ASSERT(kdColor != grey, "Uncolored weak map key delegate");
+        MOZ_ASSERT(vColor != grey, "Uncolored weak map value");
 
-      if (mColor == black && kColor != black && kdColor == black) {
-        FloodBlackNode(aQueue, mWhiteNodeCount, wm->mKey);
-        anyChanged = true;
+        if (mColor == black && kColor != black && kdColor == black) {
+          FloodBlackNode(aQueue, mWhiteNodeCount, wm->mKey);
+          anyChanged = true;
+        }
+
+        if (mColor == black && kColor == black && vColor != black) {
+          FloodBlackNode(aQueue, mWhiteNodeCount, wm->mVal);
+          anyChanged = true;
+        }
       }
+    } while (anyChanged);
+    return;
+  }
 
-      if (mColor == black && kColor == black && vColor != black) {
-        FloodBlackNode(aQueue, mWhiteNodeCount, wm->mVal);
-        anyChanged = true;
+  // O(W + V + E) indexed propagation for large WeakMap sets.
+  nsTHashMap<nsPtrHashKey<PtrInfo>, nsTArray<uint32_t>> waiters;
+  nsTArray<uint32_t> worklist;
+  worklist.SetCapacity(count / 4 + 16);
+
+  auto addWaiter = [&](PtrInfo* aNode, uint32_t aIdx) {
+    if (aNode && aNode->mColor != black) {
+      waiters.LookupOrInsert(aNode).AppendElement(aIdx);
+    }
+  };
+
+  for (uint32_t i = 0; i < count; i++) {
+    WeakMapping* wm = &mGraph.mWeakMaps[i];
+    uint32_t mColor = wm->mMap ? wm->mMap->mColor : black;
+    uint32_t kColor = wm->mKey ? wm->mKey->mColor : black;
+    uint32_t kdColor = wm->mKeyDelegate ? wm->mKeyDelegate->mColor : black;
+    uint32_t vColor = wm->mVal ? wm->mVal->mColor : black;
+
+    MOZ_ASSERT(mColor != grey, "Uncolored weak map");
+    MOZ_ASSERT(kColor != grey, "Uncolored weak map key");
+    MOZ_ASSERT(kdColor != grey, "Uncolored weak map key delegate");
+    MOZ_ASSERT(vColor != grey, "Uncolored weak map value");
+
+    if (vColor == black && kColor == black) {
+      continue;
+    }
+
+    if ((mColor == black && kColor != black && kdColor == black) ||
+        (mColor == black && kColor == black && vColor != black)) {
+      worklist.AppendElement(i);
+    }
+    addWaiter(wm->mMap, i);
+    addWaiter(wm->mKey, i);
+    addWaiter(wm->mKeyDelegate, i);
+  }
+
+  auto floodWithWakeup = [&](PtrInfo* aRoot) {
+    MOZ_ASSERT(aQueue.IsEmpty());
+    MOZ_RELEASE_ASSERT(aRoot);
+    auto markBlack = [&](PtrInfo* aNode) {
+      if (!aNode->WasTraversed() || aNode->mColor == black) {
+        return;
+      }
+      if (aNode->mColor == white) {
+        --mWhiteNodeCount;
+      }
+      aNode->mColor = black;
+      if (auto entry = waiters.Lookup(aNode)) {
+        worklist.AppendElements(entry.Data());
+        entry.Remove();
+      }
+      aQueue.Push(std::move(aNode));
+    };
+
+    markBlack(aRoot);
+    while (!aQueue.IsEmpty()) {
+      PtrInfo* pi = aQueue.Pop();
+      for (EdgePool::Iterator child = pi->FirstChild(),
+                              child_end = pi->LastChild();
+           child != child_end; ++child) {
+        PtrInfo* childPi = *child;
+        MOZ_RELEASE_ASSERT(childPi);
+        markBlack(childPi);
       }
     }
-  } while (anyChanged);
+  };
+
+  while (!worklist.IsEmpty()) {
+    uint32_t i = worklist.PopLastElement();
+    WeakMapping* wm = &mGraph.mWeakMaps[i];
+
+    uint32_t mColor = wm->mMap ? wm->mMap->mColor : black;
+    uint32_t kColor = wm->mKey ? wm->mKey->mColor : black;
+    uint32_t kdColor = wm->mKeyDelegate ? wm->mKeyDelegate->mColor : black;
+    uint32_t vColor = wm->mVal ? wm->mVal->mColor : black;
+
+    if (mColor == black && kColor != black && kdColor == black) {
+      floodWithWakeup(wm->mKey);
+      kColor = wm->mKey->mColor;
+    }
+
+    if (mColor == black && kColor == black && vColor != black) {
+      floodWithWakeup(wm->mVal);
+    }
+  }
 }
 
 // Flood black from any objects in the purple buffer that are in the CC graph.
@@ -3490,6 +3582,9 @@ nsCycleCollector::nsCycleCollector()
 
 nsCycleCollector::~nsCycleCollector() {
   MOZ_ASSERT(!mJSPurpleBuffer, "Didn't call JSPurpleBuffer::Destroy?");
+  if (mIncrementalPhase != IdlePhase) {
+    --gIncrementalCCActiveCount;
+  }
 
   UnregisterWeakMemoryReporter(this);
 }
@@ -3717,7 +3812,10 @@ void nsCycleCollector::CleanupAfterCollection() {
     mCCJSRuntime->EndCycleCollectionCallback(mResults);
     timeLog.Checkpoint("CleanupAfterCollection::EndCycleCollectionCallback()");
   }
-  mIncrementalPhase = IdlePhase;
+  if (mIncrementalPhase != IdlePhase) {
+    mIncrementalPhase = IdlePhase;
+    --gIncrementalCCActiveCount;
+  }
 }
 
 void nsCycleCollector::ShutdownCollect() {
@@ -4070,7 +4168,9 @@ void nsCycleCollector::BeginCollection(
   timeLog.Checkpoint("SelectPointers()");
 
   mBuilder->DoneAddingRoots();
+  MOZ_ASSERT(mIncrementalPhase == IdlePhase);
   mIncrementalPhase = GraphBuildingPhase;
+  ++gIncrementalCCActiveCount;
 }
 
 uint32_t nsCycleCollector::SuspectedCount() {

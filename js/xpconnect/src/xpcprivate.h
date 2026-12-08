@@ -585,6 +585,7 @@ class XPCJSRuntime final : public mozilla::CycleCollectedJSRuntime {
   XPCWrappedNativeScopeList mWrappedNativeScopes;
   WrappedNativeProtoVector mDyingWrappedNativeProtos;
   bool mGCIsRunning;
+  uint32_t mTearOffSweepCounter = 0;
   nsTArray<nsISupports*> mNativesToReleaseArray;
   bool mDoingFinalization;
   mozilla::LinkedList<nsXPCWrappedJS> mSubjectToFinalizationWJS;

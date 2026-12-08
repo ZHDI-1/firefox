@@ -245,6 +245,8 @@ class nsAutoOwningEventTarget {
 #define NS_REFCOUNT_CHANGE (1 << NS_NUMBER_OF_FLAGS_IN_REFCNT)
 #define NS_REFCOUNT_VALUE(_val) (_val >> NS_NUMBER_OF_FLAGS_IN_REFCNT)
 
+extern mozilla::Atomic<uint32_t, mozilla::Relaxed> gIncrementalCCActiveCount;
+
 class nsCycleCollectingAutoRefCnt {
  public:
   typedef void (*Suspect)(void* aPtr, nsCycleCollectionParticipant* aCp,
@@ -268,8 +270,11 @@ class nsCycleCollectingAutoRefCnt {
     mRefCntAndFlags += NS_REFCOUNT_CHANGE;
     mRefCntAndFlags &= ~NS_IS_PURPLE;
     // For incremental cycle collection, use the purple buffer to track objects
-    // that have been AddRef'd.
-    if (!IsInPurpleBuffer()) {
+    // that have been AddRef'd during an active incremental CC graph build/scan.
+    // When no incremental CC is running, an AddRef cannot create a newly
+    // unreachable garbage cycle and skipping purple-buffer suspicion avoids
+    // churning the nursery purple buffer on live objects.
+    if (MOZ_UNLIKELY(gIncrementalCCActiveCount != 0) && !IsInPurpleBuffer()) {
       mRefCntAndFlags |= NS_IN_PURPLE_BUFFER;
       // Refcount isn't zero, so Suspect won't delete anything.
       MOZ_ASSERT(get() > 0);

@@ -7090,7 +7090,7 @@
 # (authenticated/saved-login/COOP+COEP) sites always remain strictly isolated.
 - name: fission.ultra.maxIsolatedProcesses
   type: uint32_t
-  value: 48
+  value: 24
   mirror: always
 
 # If true, do not send blocklisted preference values to the subprocess

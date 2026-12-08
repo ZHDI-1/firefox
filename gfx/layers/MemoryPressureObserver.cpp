@@ -35,6 +35,7 @@ already_AddRefed<MemoryPressureObserver> MemoryPressureObserver::Create(
 
   bool useWeakRef = false;
   service->AddObserver(observer, "memory-pressure", useWeakRef);
+  service->AddObserver(observer, "ultra-parent-trim", useWeakRef);
 
   return observer.forget();
 }
@@ -47,6 +48,7 @@ void MemoryPressureObserver::Unregister() {
   nsCOMPtr<nsIObserverService> service = services::GetObserverService();
   if (service) {
     service->RemoveObserver(this, "memory-pressure");
+    service->RemoveObserver(this, "ultra-parent-trim");
   }
 
   mListener = nullptr;
@@ -55,13 +57,16 @@ void MemoryPressureObserver::Unregister() {
 NS_IMETHODIMP
 MemoryPressureObserver::Observe(nsISupports* aSubject, const char* aTopic,
                                 const char16_t* aData) {
-  if (mListener && strcmp(aTopic, "memory-pressure") == 0) {
+  if (mListener && (strcmp(aTopic, "memory-pressure") == 0 ||
+                    strcmp(aTopic, "ultra-parent-trim") == 0)) {
     MemoryPressureReason reason = MemoryPressureReason::LOW_MEMORY;
-    auto reason_string = nsDependentString(aData);
-    if (StringBeginsWith(reason_string, u"low-memory-ongoing"_ns)) {
-      reason = MemoryPressureReason::LOW_MEMORY_ONGOING;
-    } else if (StringBeginsWith(reason_string, u"heap-minimize"_ns)) {
-      reason = MemoryPressureReason::HEAP_MINIMIZE;
+    if (aData) {
+      auto reason_string = nsDependentString(aData);
+      if (StringBeginsWith(reason_string, u"low-memory-ongoing"_ns)) {
+        reason = MemoryPressureReason::LOW_MEMORY_ONGOING;
+      } else if (StringBeginsWith(reason_string, u"heap-minimize"_ns)) {
+        reason = MemoryPressureReason::HEAP_MINIMIZE;
+      }
     }
     mListener->OnMemoryPressure(reason);
   }

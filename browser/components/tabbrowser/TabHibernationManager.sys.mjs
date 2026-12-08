@@ -38,9 +38,9 @@ export var TabHibernationManager = {
     this._initialized = true;
 
     XPCOMUtils.defineLazyPreferenceGetter(this, "enabled", PREF_ENABLED, true);
-    XPCOMUtils.defineLazyPreferenceGetter(this, "l1DelayMs", PREF_L1_MS, 15000);
-    XPCOMUtils.defineLazyPreferenceGetter(this, "l2DelayMs", PREF_L2_MS, 45000);
-    XPCOMUtils.defineLazyPreferenceGetter(this, "l3DelayMs", PREF_L3_MS, 70000);
+    XPCOMUtils.defineLazyPreferenceGetter(this, "l1DelayMs", PREF_L1_MS, 12000);
+    XPCOMUtils.defineLazyPreferenceGetter(this, "l2DelayMs", PREF_L2_MS, 35000);
+    XPCOMUtils.defineLazyPreferenceGetter(this, "l3DelayMs", PREF_L3_MS, 60000);
     XPCOMUtils.defineLazyPreferenceGetter(this, "tickMs", PREF_TICK_MS, 5000);
 
     Services.obs.addObserver(this, "browser-delayed-startup-finished");
@@ -156,7 +156,7 @@ export var TabHibernationManager = {
     let promotedThisTick = 0;
     // Cap per-tick heavy L2/L3 promotions to keep parent UI smooth while
     // still advancing 100+ background tabs promptly.
-    const maxHeavyPerTick = 24;
+    const maxHeavyPerTick = 48;
 
     for (let win of Services.wm.getEnumerator("navigator:browser")) {
       if (!win || win.closed || !win.gBrowser) {
@@ -223,12 +223,10 @@ export var TabHibernationManager = {
 
   _trimParentProcess() {
     try {
-      // Gently schedule GC & CC in the parent process to reclaim dead chrome
-      // wrappers, tab-strip churn, and transient IPC buffers without touching
-      // content tabs.
-      Cu.forceGC();
-      Cu.forceCC();
-      Cu.forceShrinkingGC();
+      // Gently trim Parent process WebRender caches, SurfaceCache, font caches,
+      // JS/CC heaps, and jemalloc dirty/freed pages without broadcasting
+      // memory-pressure to content tabs.
+      Services.obs.notifyObservers(null, "ultra-parent-trim");
     } catch {
       // Ignore during shutdown.
     }

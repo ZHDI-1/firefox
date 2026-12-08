@@ -1271,9 +1271,9 @@ pref("browser.tabs.min_inactive_duration_before_unload", 300000);
 
 // Firefox ULTRA five-tier background tab hibernation (L0 -> L1 -> L2 -> L3 -> L4).
 pref("browser.tabs.hibernation.enabled", true);
-pref("browser.tabs.hibernation.l1DelayMs", 15000);
-pref("browser.tabs.hibernation.l2DelayMs", 45000);
-pref("browser.tabs.hibernation.l3DelayMs", 70000);
+pref("browser.tabs.hibernation.l1DelayMs", 12000);
+pref("browser.tabs.hibernation.l2DelayMs", 35000);
+pref("browser.tabs.hibernation.l3DelayMs", 60000);
 pref("browser.tabs.hibernation.tickMs", 5000);
 
 // Does middleclick paste of clipboard to new tab button

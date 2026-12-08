@@ -245,6 +245,10 @@ nsJSEnvironmentObserver::Observe(nsISupports* aSubject, const char* aTopic,
       // Asynchronously GC.
       nsJSContext::LowMemoryGC();
     }
+  } else if (!nsCRT::strcmp(aTopic, "ultra-parent-trim")) {
+    if (XRE_IsParentProcess() && !sShuttingDown) {
+      nsJSContext::RunUnifiedDomJsSweep(JS::GCReason::MEM_PRESSURE);
+    }
   } else if (!nsCRT::strcmp(aTopic, "memory-pressure-stop")) {
     nsJSContext::SetLowMemoryState(false);
   } else if (!nsCRT::strcmp(aTopic, "user-interaction-inactive")) {
@@ -2020,6 +2024,7 @@ void nsJSContext::EnsureStatics() {
 
   nsIObserver* observer = new nsJSEnvironmentObserver();
   obs->AddObserver(observer, "memory-pressure", false);
+  obs->AddObserver(observer, "ultra-parent-trim", false);
   obs->AddObserver(observer, "user-interaction-inactive", false);
   obs->AddObserver(observer, "user-interaction-active", false);
   obs->AddObserver(observer, "quit-application", false);

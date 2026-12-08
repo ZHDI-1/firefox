@@ -87,7 +87,9 @@
 #include "nsDeviceContext.h"
 #include "nsGlobalWindowInner.h"
 #include "nsJSEnvironment.h"
+#include "gfxFont.h"
 #include "mozilla/image/SurfaceCache.h"
+#include "js/GCAPI.h"
 #include "js/Realm.h"
 #ifdef MOZ_MEMORY
 #  include "mozmemory.h"
@@ -3202,14 +3204,38 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
     return;
   }
 
+  // Helper to recursively visit this document and all in-process subdocuments
+  // (critical when cross-origin subframes are folded into the same SharedWeb
+  // process).
+  auto forEachDoc = [&](auto&& aFn) {
+    if (!doc) {
+      return;
+    }
+    nsTArray<RefPtr<Document>> docs;
+    docs.AppendElement(doc);
+    for (size_t idx = 0; idx < docs.Length(); ++idx) {
+      RefPtr<Document> cur = docs[idx];
+      cur->EnumerateSubDocuments([&](Document& aSubdoc) {
+        docs.AppendElement(&aSubdoc);
+        return CallState::Continue;
+      });
+    }
+    for (const RefPtr<Document>& d : docs) {
+      aFn(d.get());
+    }
+  };
+
   // L1: Shed-Transient (RDL, TextRuns, RuleTree, decoded image surfaces).
   if (aLevel >= 1 && mHibernationLevel < 1) {
     if (presShell) {
       presShell->ShedTransientState(/* aClearTextRuns = */ true);
     }
-    if (doc) {
-      doc->DiscardTrackedImages();
-    }
+    forEachDoc([](Document* aDoc) {
+      if (PresShell* subPS = aDoc->GetPresShell()) {
+        subPS->ShedTransientState(/* aClearTextRuns = */ true);
+      }
+      aDoc->DiscardTrackedImages();
+    });
 #ifdef MOZ_MEMORY
     jemalloc_free_dirty_pages();
 #  ifdef XP_DARWIN
@@ -3220,14 +3246,16 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
   }
 
   // L2: Compact & Freeze (suspend background timers, discard unlocked surfaces,
-  // shrink nursery, run unified shrinking/compacting GC + CC, purge allocator).
+  // flush font word caches, shrink nursery, run unified shrinking/compacting
+  // GC + CC, purge allocator).
   if (aLevel >= 2 && mHibernationLevel < 2) {
     if (inner && !mHibernationSuspended) {
       inner->Suspend(/* aIncludeSubWindows = */ true);
       mHibernationSuspended = true;
     }
-    if (doc) {
-      doc->DiscardTrackedImages();
+    forEachDoc([](Document* aDoc) { aDoc->DiscardTrackedImages(); });
+    if (gfxFontCache* fontCache = gfxFontCache::GetCache()) {
+      fontCache->FlushShapedWordCaches();
     }
     const bool allHidden = !HasAnyVisibleBrowserChildInProcess();
     if (allHidden) {
@@ -3239,6 +3267,18 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
         }
       }
       nsJSContext::RunUnifiedDomJsSweep(JS::GCReason::PAGE_HIDE);
+    } else if (inner) {
+      // Even when sharing a SharedWeb process with an active tab, still shrink
+      // & compact this hibernated tab's own JS zone.
+      AutoJSAPI jsapi;
+      if (jsapi.Init(inner)) {
+        JSContext* cx = jsapi.cx();
+        if (JS::Zone* zone = js::GetContextZone(cx)) {
+          JS::PrepareZoneForGC(cx, zone);
+          JS::NonIncrementalGC(cx, JS::GCOptions::Shrink,
+                               JS::GCReason::PAGE_HIDE);
+        }
+      }
     }
 #ifdef MOZ_MEMORY
     jemalloc_free_dirty_pages();
@@ -3250,17 +3290,30 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
   }
 
   // L3: Cold-Pack (LZ4-compress large cold ArrayBuffers & Wasm linear memory
-  // >= 64 KiB and immediately drop physical pages back to OS).
+  // >= 32 KiB across both top-level window AND all in-process subdocuments,
+  // immediately dropping physical pages back to OS).
   if (aLevel >= 3 && mHibernationLevel < 3) {
-    if (inner) {
+    auto compressWindow = [&](nsGlobalWindowInner* aWin) {
+      if (!aWin) {
+        return;
+      }
       AutoJSAPI jsapi;
-      if (jsapi.Init(inner)) {
+      if (jsapi.Init(aWin)) {
         JSContext* cx = jsapi.cx();
         JS::Realm* realm = JS::GetCurrentRealmOrNull(cx);
         ColdMemoryCompressor::CompressRealmBuffers(cx, realm, ownerId,
-                                                   64 * 1024);
+                                                   32 * 1024);
       }
-    }
+    };
+    compressWindow(inner);
+    forEachDoc([&](Document* aDoc) {
+      if (nsGlobalWindowInner* subWin =
+              nsGlobalWindowInner::Cast(aDoc->GetInnerWindow())) {
+        if (subWin != inner) {
+          compressWindow(subWin);
+        }
+      }
+    });
 #ifdef MOZ_MEMORY
     jemalloc_free_dirty_pages();
 #  ifdef XP_DARWIN

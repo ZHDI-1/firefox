@@ -128,7 +128,8 @@ NS_IMPL_ISUPPORTS(gfxFontCache::Observer, nsIObserver)
 NS_IMETHODIMP
 gfxFontCache::Observer::Observe(nsISupports* aSubject, const char* aTopic,
                                 const char16_t* someData) {
-  if (!nsCRT::strcmp(aTopic, "memory-pressure")) {
+  if (!nsCRT::strcmp(aTopic, "memory-pressure") ||
+      !nsCRT::strcmp(aTopic, "ultra-parent-trim")) {
     gfxFontCache* fontCache = gfxFontCache::GetCache();
     if (fontCache) {
       fontCache->FlushShapedWordCaches();
@@ -188,6 +189,7 @@ gfxFontCache::gfxFontCache(nsIEventTarget* aEventTarget)
   nsCOMPtr<nsIObserverService> obs = GetObserverService();
   if (obs) {
     obs->AddObserver(new Observer, "memory-pressure", false);
+    obs->AddObserver(new Observer, "ultra-parent-trim", false);
   }
 
   nsIEventTarget* target = nullptr;

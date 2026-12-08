@@ -791,6 +791,7 @@ class SurfaceCacheImpl final : public nsIMemoryReporter {
     nsCOMPtr<nsIObserverService> os = services::GetObserverService();
     if (os) {
       os->AddObserver(mMemoryPressureObserver, "memory-pressure", false);
+      os->AddObserver(mMemoryPressureObserver, "ultra-parent-trim", false);
     }
   }
 
@@ -799,6 +800,7 @@ class SurfaceCacheImpl final : public nsIMemoryReporter {
     nsCOMPtr<nsIObserverService> os = services::GetObserverService();
     if (os) {
       os->RemoveObserver(mMemoryPressureObserver, "memory-pressure");
+      os->RemoveObserver(mMemoryPressureObserver, "ultra-parent-trim");
     }
 
     UnregisterWeakMemoryReporter(this);
@@ -1630,7 +1632,8 @@ class SurfaceCacheImpl final : public nsIMemoryReporter {
       nsTArray<RefPtr<CachedSurface>> discard;
       {
         StaticMutexAutoLock lock(sInstanceMutex);
-        if (sInstance && strcmp(aTopic, "memory-pressure") == 0) {
+        if (sInstance && (strcmp(aTopic, "memory-pressure") == 0 ||
+                          strcmp(aTopic, "ultra-parent-trim") == 0)) {
           sInstance->DiscardForMemoryPressure(lock);
           sInstance->TakeDiscard(discard, lock);
         }

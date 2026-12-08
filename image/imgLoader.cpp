@@ -22,6 +22,7 @@
 #include "mozilla/ClearOnShutdown.h"
 #include "mozilla/LoadInfo.h"
 #include "mozilla/Maybe.h"
+#include "mozilla/MemoryBudgetBroker.h"
 #include "mozilla/NullPrincipal.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/ProfilerLabels.h"
@@ -1762,8 +1763,10 @@ void imgLoader::CheckCacheLimits() {
                  "imgLoader::CheckCacheLimits -- incorrect cache size");
   }
 
-  // Remove entries from the cache until we're back at our desired max size.
-  while (mCacheQueue.GetSize() > sCacheMaxSize) {
+  // Remove entries from the cache until we're back at our dynamic budget limit.
+  const uint32_t effectiveLimit =
+      std::min<uint32_t>(sCacheMaxSize, MemoryBudgetBroker::GetImgCacheMaxBytes());
+  while (mCacheQueue.GetSize() > effectiveLimit) {
     // Remove the first entry in the queue.
     RefPtr<imgCacheEntry> entry(mCacheQueue.Pop());
 

@@ -49,6 +49,7 @@
 #include "mozilla/Services.h"
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPrefs_fission.h"
+#include "mozilla/MemoryBudgetBroker.h"
 #include "mozilla/StaticPtr.h"
 #include "mozilla/dom/CanonicalBrowsingContext.h"
 #include "nsIScriptSecurityManager.h"
@@ -68,8 +69,8 @@ using namespace mozilla::dom;
 // the pref is changed.
 #define PREF_FISSION_BFCACHEINPARENT "fission.bfcacheInParent"
 
-// Default this to time out unused content viewers after 30 minutes
-#define CONTENT_VIEWER_TIMEOUT_SECONDS_DEFAULT (30 * 60)
+// Default this to time out unused content viewers after 5 minutes (Firefox ULTRA)
+#define CONTENT_VIEWER_TIMEOUT_SECONDS_DEFAULT (5 * 60)
 
 static constexpr const char* kObservedPrefs[] = {
     PREF_SHISTORY_SIZE, PREF_SHISTORY_MAX_TOTAL_VIEWERS,
@@ -2143,19 +2144,33 @@ void nsSHistory::GloballyEvictDocumentViewers() {
     entries.AppendElements(shEntries);
   }
 
+  // Byte-Budgeted Stripped BFCache (Firefox ULTRA): compute the live global
+  // viewer cap from MemoryBudgetBroker's byte budget (assuming ~16 MiB per
+  // stripped frozen viewer) and current pressure level.
+  int32_t effectiveMaxViewers = sHistoryMaxTotalViewers;
+  if (effectiveMaxViewers > 0) {
+    if (MemoryBudgetBroker::GetPressureLevel() ==
+        MemoryBudgetBroker::PressureLevel::Critical) {
+      effectiveMaxViewers = 0;
+    } else {
+      uint64_t budgetBytes = MemoryBudgetBroker::GetBFCacheBudgetBytes();
+      int32_t budgetViewers =
+          std::max<int32_t>(1, int32_t(budgetBytes / (16u * 1024u * 1024u)));
+      effectiveMaxViewers = std::min(effectiveMaxViewers, budgetViewers);
+    }
+  }
+
   // We now have collected all cached content viewers.  First check that we
   // have enough that we actually need to evict some.
-  if ((int32_t)entries.Length() <= sHistoryMaxTotalViewers) {
+  if ((int32_t)entries.Length() <= effectiveMaxViewers) {
     return;
   }
 
   // If we need to evict, sort our list of entries and evict the largest
-  // ones.  (We could of course get better algorithmic complexity here by using
-  // a heap or something more clever.  But sHistoryMaxTotalViewers isn't large,
-  // so let's not worry about it.)
+  // ones.
   entries.Sort();
 
-  for (int32_t i = entries.Length() - 1; i >= sHistoryMaxTotalViewers; --i) {
+  for (int32_t i = entries.Length() - 1; i >= effectiveMaxViewers; --i) {
     (entries[i].mSHistory)->EvictDocumentViewerForEntry(entries[i].mEntry);
   }
 }

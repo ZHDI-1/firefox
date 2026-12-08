@@ -15316,6 +15316,23 @@ void Document::SetLockingImages(bool aLocking) {
   mLockingImages = aLocking;
 }
 
+void Document::DiscardTrackedImages() {
+  // Unlock if currently locked and request immediate discard of decoded
+  // surfaces while preserving compressed bytes for fast re-decode on wake.
+  bool wasLocked = mLockingImages;
+  mLockingImages = false;
+  for (imgIRequest* req : mTrackedImages.Keys()) {
+    if (wasLocked) {
+      req->UnlockImage();
+    }
+    nsCOMPtr<imgIContainer> image;
+    req->GetImage(getter_AddRefs(image));
+    if (image) {
+      image->RequestDiscard();
+    }
+  }
+}
+
 void Document::SetImageAnimationState(bool aAnimating) {
   // If there's no change, there's nothing to do.
   if (mAnimatingImages == aAnimating) {

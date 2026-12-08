@@ -19,6 +19,7 @@
 #include "mozilla/BackgroundHangMonitor.h"
 #include "mozilla/BasePrincipal.h"
 #include "mozilla/ClearOnShutdown.h"
+#include "mozilla/MemoryBudgetBroker.h"
 #include "mozilla/ClipboardContentAnalysisChild.h"
 #include "mozilla/ClipboardReadRequestChild.h"
 #include "mozilla/Components.h"
@@ -2405,6 +2406,12 @@ mozilla::ipc::IPCResult ContentChild::RecvSimpleURIUnknownRemoteSchemes(
 mozilla::ipc::IPCResult ContentChild::RecvUpdateL10nFileSources(
     nsTArray<mozilla::dom::L10nFileSourceDescriptor>&& aDescriptors) {
   L10nRegistry::RegisterFileSourcesFromParentProcess(aDescriptors);
+  return IPC_OK();
+}
+
+mozilla::ipc::IPCResult ContentChild::RecvAttachMemoryBudgetBroker(
+    mozilla::ipc::ReadOnlySharedMemoryHandle&& aHandle) {
+  MemoryBudgetBroker::AttachChildMapping(std::move(aHandle));
   return IPC_OK();
 }
 

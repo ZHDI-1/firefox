@@ -25,6 +25,7 @@
 #include "mozilla/CheckedInt.h"
 #include "mozilla/DebugOnly.h"
 #include "mozilla/Likely.h"
+#include "mozilla/MemoryBudgetBroker.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/StaticMutex.h"
 #include "mozilla/StaticPrefs_image.h"
@@ -35,6 +36,7 @@
 #include "nsRefPtrHashtable.h"
 #include "nsSize.h"
 #include "nsTArray.h"
+#include "nsXULAppAPI.h"
 #include "prsystem.h"
 
 using std::max;
@@ -842,11 +844,18 @@ class SurfaceCacheImpl final : public nsIMemoryReporter {
       return InsertOutcome::FAILURE;
     }
 
-    // Remove elements in order of cost until we can fit this in the cache. Note
+    // Remove elements in order of cost until we can fit this in the cache
+    // AND stay within the live global MemoryBudgetBroker soft budget. Note
     // that locked surfaces aren't in mCosts, so we never remove them here.
+    const Cost dynamicMax = EffectiveMaxCost();
     while (cost > mAvailableCost) {
       MOZ_ASSERT(!mCosts.IsEmpty(),
                  "Removed everything and it still won't fit");
+      Remove(mCosts.LastElement().Surface(), /* aStopTracking */ true,
+             aAutoLock);
+    }
+    while ((mMaxCost - mAvailableCost) + cost > dynamicMax &&
+           !mCosts.IsEmpty()) {
       Remove(mCosts.LastElement().Surface(), /* aStopTracking */ true,
              aAutoLock);
     }
@@ -1121,6 +1130,13 @@ class SurfaceCacheImpl final : public nsIMemoryReporter {
     }
 
     return LookupResult(std::move(drawableSurface), matchType, suggestedSize);
+  }
+
+  Cost EffectiveMaxCost() const {
+    uint64_t brokerBytes = MemoryBudgetBroker::GetSurfaceCacheMaxBytes();
+    Cost brokerCost =
+        Cost(std::min<uint64_t>(brokerBytes, uint64_t(UINT32_MAX)));
+    return std::min(mMaxCost, brokerCost);
   }
 
   bool CanHold(const Cost aCost) const { return aCost <= mMaxCost; }
@@ -1698,6 +1714,14 @@ void SurfaceCache::Initialize() {
     memorySize = 256 * 1024 * 1024;  // Fall back to 256MB.
   }
   uint64_t proposedSize = memorySize / surfaceCacheSizeFactor;
+  // Cap Parent process SurfaceCache strictly at 64 MiB (instead of 1.98 GiB!)
+  // and cap Content process startup hard limit at 256 MiB (further scaled
+  // dynamically by MemoryBudgetBroker).
+  if (XRE_IsParentProcess()) {
+    surfaceCacheMaxSizeKB = min(surfaceCacheMaxSizeKB, uint64_t(64 * 1024));
+  } else {
+    surfaceCacheMaxSizeKB = min(surfaceCacheMaxSizeKB, uint64_t(256 * 1024));
+  }
   uint64_t surfaceCacheSizeBytes =
       min(proposedSize, surfaceCacheMaxSizeKB * 1024);
   uint32_t finalSurfaceCacheSizeBytes =

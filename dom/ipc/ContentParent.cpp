@@ -36,6 +36,7 @@
 #include "mozilla/BasePrincipal.h"
 #include "mozilla/Casting.h"
 #include "mozilla/ClearOnShutdown.h"
+#include "mozilla/MemoryBudgetBroker.h"
 #include "mozilla/ClipboardContentAnalysisParent.h"
 #include "mozilla/ClipboardReadRequestParent.h"
 #include "mozilla/ClipboardWriteRequestParent.h"
@@ -1876,6 +1877,7 @@ void ContentParent::ProcessingError(Result aCode, const char* aReason) {
 }
 
 void ContentParent::ActorDestroy(ActorDestroyReason why) {
+  MemoryBudgetBroker::NoteContentProcessEnded();
 #ifdef FUZZING_SNAPSHOT
   MOZ_FUZZING_IPC_DROP_PEER("ContentParent::ActorDestroy");
 #endif
@@ -2878,6 +2880,11 @@ bool ContentParent::InitInternal(ProcessPriority aInitialPriority) {
       nsFrameMessageManager::sParentProcessManager->SharedData();
   sharedData->Flush();
   sharedData->SendTo(this);
+
+  MemoryBudgetBroker::NoteContentProcessStarted();
+  if (auto budgetHandle = MemoryBudgetBroker::CloneReadOnlyHandle()) {
+    (void)SendAttachMemoryBudgetBroker(std::move(budgetHandle));
+  }
 
   nsCOMPtr<nsIChromeRegistry> registrySvc = nsChromeRegistry::GetService();
   nsChromeRegistryChrome* chromeRegistry =

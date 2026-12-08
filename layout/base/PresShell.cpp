@@ -10642,6 +10642,10 @@ void PresShell::Freeze(bool aIncludeSubDocuments) {
   mFrozen = true;
   if (mDocument) {
     UpdateImageLockingState();
+    // Stripped BFCache (Firefox ULTRA): drop decoded image surfaces while
+    // retaining compressed image bytes so BFCache hits stay fast at a fraction
+    // of the memory cost.
+    mDocument->DiscardTrackedImages();
   }
   ShedTransientState(/* aClearTextRuns = */ true);
 }

@@ -3466,6 +3466,7 @@ class Document : public nsINode,
   // state is unlocked/false.
   bool GetLockingImages() const { return mLockingImages; }
   void SetLockingImages(bool);
+  void DiscardTrackedImages();
 
   // Makes the images on this document capable of having their animation
   // active or suspended. An Image will animate as long as at least one of its

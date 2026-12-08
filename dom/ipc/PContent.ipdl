@@ -800,6 +800,9 @@ child:
                            IPCBlob[] blobs,
                            nsCString[] changedKeys);
 
+    // Attach parent's lock-free global MemoryBudgetBroker read-only page.
+    async AttachMemoryBudgetBroker(ReadOnlySharedMemoryHandle aHandle);
+
     // nsIPermissionManager messages
     async AddPermission(Permission permission);
     async RemoveAllPermissions();

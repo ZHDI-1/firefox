@@ -4,6 +4,8 @@
 
 #include "AvailableMemoryWatcher.h"
 
+#include "mozilla/MemoryBudgetBroker.h"
+
 #include "mozilla/ClearOnShutdown.h"
 #include "mozilla/ErrorResult.h"
 #include "mozilla/RefPtr.h"
@@ -135,6 +137,8 @@ nsresult nsAvailableMemoryWatcherBase::OnUnloadAttemptCompleted(
     // cache/GC/dirty-page reclamation until every discardable tab is gone.
     case NS_OK:
       ++mNumOfTabUnloading;
+      MemoryBudgetBroker::SetPressureLevel(
+          MemoryBudgetBroker::PressureLevel::High);
       if (mNumOfMemoryPressure == 0 || (mNumOfTabUnloading % 3) == 0) {
         ++mNumOfMemoryPressure;
         NS_NotifyOfEventualMemoryPressure(MemoryPressureState::LowMemory);
@@ -144,6 +148,8 @@ nsresult nsAvailableMemoryWatcherBase::OnUnloadAttemptCompleted(
     // There was no unloadable tab.
     case NS_ERROR_NOT_AVAILABLE:
       ++mNumOfMemoryPressure;
+      MemoryBudgetBroker::SetPressureLevel(
+          MemoryBudgetBroker::PressureLevel::Critical);
       NS_NotifyOfEventualMemoryPressure(MemoryPressureState::LowMemory);
       break;
 
@@ -166,6 +172,8 @@ void nsAvailableMemoryWatcherBase::UpdateLowMemoryTimeStamp() {
 
 void nsAvailableMemoryWatcherBase::RecordTelemetryEventOnHighMemory(
     const MutexAutoLock&) {
+  MemoryBudgetBroker::SetPressureLevel(
+      MemoryBudgetBroker::PressureLevel::Normal);
   glean::memory_watcher::on_high_memory_stats.Record(
       Some(glean::memory_watcher::OnHighMemoryStatsExtra{
           Some(nsPrintfCString(

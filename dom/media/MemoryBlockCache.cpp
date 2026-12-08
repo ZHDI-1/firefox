@@ -7,6 +7,7 @@
 #include "mozilla/Atomics.h"
 #include "mozilla/ClearOnShutdown.h"
 #include "mozilla/Logging.h"
+#include "mozilla/MemoryBudgetBroker.h"
 #include "mozilla/Services.h"
 #include "mozilla/StaticPrefs_media.h"
 #include "nsWeakReference.h"
@@ -77,10 +78,12 @@ bool MemoryBlockCache::EnsureBufferCanContain(size_t aContentLength) {
   {
     static const size_t sysmem =
         std::max<size_t>(PR_GetPhysicalMemorySize(), 32 * 1024 * 1024);
-    const size_t limit = std::min(
+    const size_t prefLimit = std::min(
         size_t(StaticPrefs::media_memory_caches_combined_limit_kb()) * 1024,
         sysmem * StaticPrefs::media_memory_caches_combined_limit_pc_sysmem() /
             100);
+    const size_t limit = std::min<size_t>(
+        prefLimit, MemoryBudgetBroker::GetMediaCacheMaxBytes());
     const size_t currentSizes = gCombinedSizes.load();
     if (currentSizes + extra > limit) {
       LOG("EnsureBufferCanContain({}) - buffer size {}, wanted + {} = {};"

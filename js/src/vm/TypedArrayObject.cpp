@@ -154,6 +154,7 @@ bool TypedArrayObject::ensureHasBuffer(JSContext* cx,
 
   ArrayBufferObject* buffer;
   if (tarray->hasMallocedElements(cx)) {
+    JS::NotifyColdBufferTouched(tarray->elements(), byteLength);
     // Allocate a new array buffer and transfer our malloced buffer to it
     // without copying.
     buffer =
@@ -227,6 +228,7 @@ void FixedLengthTypedArrayObject::finalize(JS::GCContext* gcx, JSObject* obj) {
 
   // Free the data slot pointer if it does not point into the old JSObject.
   if (!curObj->hasInlineElements()) {
+    JS::NotifyColdBufferReleased(curObj->elements(), curObj->byteLength());
     size_t nbytes = RoundUp(curObj->byteLength(), sizeof(Value));
     gcx->free_(obj, curObj->elements(), nbytes, MemoryUse::TypedArrayElements);
   }

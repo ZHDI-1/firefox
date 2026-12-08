@@ -52,6 +52,7 @@
 #include "vm/JSObject.h"
 #include "vm/SelfHosting.h"
 #include "vm/SharedArrayObject.h"
+#include "vm/TypedArrayObject.h"
 #include "vm/Warnings.h"  // js::WarnNumberASCII
 #include "wasm/WasmConstants.h"
 #include "wasm/WasmLog.h"
@@ -1922,6 +1923,14 @@ JS_PUBLIC_API void JS::SetColdBufferTouchCallback(
   sColdBufferTouchCallback = cb;
 }
 
+JS_PUBLIC_API void JS::NotifyColdBufferReleased(void* data, size_t byteLength) {
+  ::NotifyColdBufferReleased(data, byteLength);
+}
+
+JS_PUBLIC_API void JS::NotifyColdBufferTouched(void* data, size_t byteLength) {
+  ::NotifyColdBufferTouched(data, byteLength);
+}
+
 JS_PUBLIC_API void JS::ForEachColdArrayBuffer(JSContext* cx, JS::Realm* realm,
                                               size_t minBytes,
                                               JS::ColdBufferVisitor visitor,
@@ -1952,6 +1961,26 @@ JS_PUBLIC_API void JS::ForEachColdArrayBuffer(JSContext* cx, JS::Realm* realm,
         for (auto iter = zone->cellIterUnsafe<JSObject>(kind, empty);
              !iter.done(); iter.next()) {
           JSObject* obj = iter.get();
+          // Firefox ULTRA (Wave E, Point 1): Cover unbuffered large
+          // FixedLengthTypedArrayObject allocations (hasMallocedElements) in
+          // addition to ArrayBufferObject and Wasm linear memory.
+          if (obj->is<FixedLengthTypedArrayObject>()) {
+            auto* ta = &obj->as<FixedLengthTypedArrayObject>();
+            if (realm && ta->realm() != realm) {
+              continue;
+            }
+            if (!ta->hasBuffer() && !ta->hasInlineElements() &&
+                ta->hasMallocedElements(cx)) {
+              size_t len = ta->byteLength();
+              void* ptr = ta->elements();
+              if (ptr && len >= minBytes) {
+                if (!ranges.append(BufferRange{ptr, len})) {
+                  return;
+                }
+              }
+            }
+            continue;
+          }
           if (!obj->is<ArrayBufferObject>()) {
             continue;
           }

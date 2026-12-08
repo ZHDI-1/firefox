@@ -75,6 +75,13 @@ class AsyncImagePipelineManager final {
                          uint64_t aGeneration, const wr::Epoch& aEpoch,
                          const wr::ExternalImageId& aImageId);
 
+  // Firefox ULTRA (Wave E, Point 2): Flush held external images and texture
+  // hosts up to aClearedEpoch for a hidden pipeline whose display list has been
+  // cleared and rendered empty, preventing creator_ref:0 compositor leaks.
+  void FlushPipelineExternalImages(const wr::PipelineId& aPipelineId,
+                                   uint64_t aGeneration,
+                                   const wr::Epoch& aClearedEpoch);
+
   // This is called from the Renderer thread to notify this class about the
   // pipelines in the most recently completed update.
   // @param aInfo PipelineInfo for the update

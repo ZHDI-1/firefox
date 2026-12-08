@@ -726,6 +726,45 @@ void AsyncImagePipelineManager::HoldExternalImage(
       std::make_unique<ForwardingExternalImage>(aEpoch, aImageId));
 }
 
+void AsyncImagePipelineManager::FlushPipelineExternalImages(
+    const wr::PipelineId& aPipelineId, uint64_t aGeneration,
+    const wr::Epoch& aClearedEpoch) {
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  if (mDestroyed) {
+    return;
+  }
+
+  PipelineTexturesHolder* holder = FindHolder(aPipelineId, aGeneration);
+  if (!holder) {
+    return;
+  }
+
+  auto keepSubmitted = std::find_if(
+      holder->mTextureHostsUntilRenderSubmitted.begin(),
+      holder->mTextureHostsUntilRenderSubmitted.end(),
+      [&aClearedEpoch](const auto& entry) {
+        return aClearedEpoch < entry.mEpoch;
+      });
+  holder->mTextureHostsUntilRenderSubmitted.erase(
+      holder->mTextureHostsUntilRenderSubmitted.begin(), keepSubmitted);
+
+  auto keepCompleted = std::find_if(
+      holder->mTextureHostsUntilRenderCompleted.begin(),
+      holder->mTextureHostsUntilRenderCompleted.end(),
+      [&aClearedEpoch](const auto& entry) {
+        return aClearedEpoch < entry->mEpoch;
+      });
+  holder->mTextureHostsUntilRenderCompleted.erase(
+      holder->mTextureHostsUntilRenderCompleted.begin(), keepCompleted);
+
+  auto keepExternal = std::find_if(
+      holder->mExternalImages.begin(), holder->mExternalImages.end(),
+      [&aClearedEpoch](const auto& entry) {
+        return aClearedEpoch < entry->mEpoch;
+      });
+  holder->mExternalImages.erase(holder->mExternalImages.begin(), keepExternal);
+}
+
 void AsyncImagePipelineManager::NotifyPipelinesUpdated(
     RefPtr<const wr::WebRenderPipelineInfo> aInfo,
     wr::RenderedFrameId aLatestFrameId,

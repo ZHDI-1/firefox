@@ -234,6 +234,8 @@ class WebRenderBridgeParent final : public PWebRenderBridgeParent,
       nsTArray<TransactionId>& aOutputTransactions);
   void NotifySceneBuiltForEpoch(const wr::Epoch& aEpoch,
                                 const TimeStamp& aEndTime);
+  void FlushClearedPipelineExternalImages(const wr::Epoch& aClearedEpoch,
+                                          bool aMarkRendered);
 
   void RetrySkippedComposite();
 
@@ -582,6 +584,8 @@ class WebRenderBridgeParent final : public PWebRenderBridgeParent,
   bool mLastNotifiedHasLayers = false;
   bool mReceivedDisplayList = false;
   bool mSkippedComposite = false;
+  bool mDisplayListCleared = false;
+  bool mClearedDisplayListRendered = false;
   // Whether this is a root (widget) WebRenderBridgeParent. Determined at
   // construction and stable for the object's lifetime. This must not be
   // derived from mWidget, because mWidget is cleared on a WebRender

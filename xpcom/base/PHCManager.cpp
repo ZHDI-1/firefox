@@ -59,7 +59,13 @@ static void UpdatePHCState() {
                           StaticPrefs::memory_phc_avg_delay_page_reuse());
     }
 
-    SetPHCSize(StaticPrefs::memory_phc_size_kb() * 1024);
+    size_t phcSizeKb = StaticPrefs::memory_phc_size_kb();
+    if (XRE_IsContentProcess()) {
+      // Firefox ULTRA (Wave E, Point 3): Cap per-content-process PHC footprint
+      // so 20-50 content processes do not burn tens of MiB in guard/slop pages.
+      phcSizeKb = std::min<size_t>(phcSizeKb, 256);
+    }
+    SetPHCSize(phcSizeKb * 1024);
 
     SetPHCState(Enabled);
     sWasPHCEnabled = true;

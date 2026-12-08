@@ -91,6 +91,10 @@ struct StartupCacheEntry {
   int32_t mHeaderOffsetInFile;
   int32_t mRequestedOrder;
   bool mRequested;
+  // Firefox ULTRA (Wave E, Point 3): Track whether GetBuffer() handed out a
+  // borrowed pointer into mData so unborrowed PutBuffer-only entries can be
+  // safely released once persisted to disk and remapped.
+  bool mBorrowed = false;
 
   MOZ_IMPLICIT StartupCacheEntry(uint32_t aOffset, uint32_t aCompressedSize,
                                  uint32_t aUncompressedSize)
@@ -164,6 +168,10 @@ class StartupCache : public nsIMemoryReporter {
 
   // Removes the cache file.
   void InvalidateCache(bool memoryOnly = false);
+
+  // Firefox ULTRA (Wave E, Point 3): Persist dirty entries and release
+  // unborrowed heap copies back to disk-backed mmap + MADV_COLD/DONTNEED.
+  void TrimPostStartupMemory();
 
   // If some event knowingly re-generates the startup cache (like live language
   // switching) count these events in order to allow them.

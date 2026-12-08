@@ -359,6 +359,7 @@ mozilla::ipc::IPCResult CompositorManagerParent::RecvNotifyMemoryPressure() {
   for (auto bridge : compositorBridges) {
     static_cast<CompositorBridgeParentBase*>(bridge)->NotifyMemoryPressure();
   }
+  SharedSurfacesParent::ExpireAllMappings();
   return IPC_OK();
 }
 

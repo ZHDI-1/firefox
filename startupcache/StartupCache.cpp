@@ -42,6 +42,8 @@
 
 #if defined(XP_WIN)
 #  include <windows.h>
+#elif defined(XP_UNIX)
+#  include <sys/mman.h>
 #endif
 
 #ifdef IS_BIG_ENDIAN
@@ -233,6 +235,10 @@ nsresult StartupCache::Init() {
   NS_ENSURE_SUCCESS(rv, rv);
   rv = mObserverService->AddObserver(mListener, "intl:app-locales-changed",
                                      false);
+  NS_ENSURE_SUCCESS(rv, rv);
+  rv = mObserverService->AddObserver(mListener, "ultra-parent-trim", false);
+  NS_ENSURE_SUCCESS(rv, rv);
+  rv = mObserverService->AddObserver(mListener, "memory-pressure", false);
   NS_ENSURE_SUCCESS(rv, rv);
 
   {
@@ -454,6 +460,7 @@ nsresult StartupCache::GetBuffer(const char* id, const char** outbuf,
   // Track that something holds a reference into mTable, so we know to hold
   // onto it in case the cache is invalidated.
   mCurTableReferenced = true;
+  value.mBorrowed = true;
   *outbuf = value.mData.get();
   *length = value.mUncompressedSize;
   return NS_OK;
@@ -524,97 +531,120 @@ Result<Ok, nsresult> StartupCache::WriteToDisk(WriteType aWriteType) {
     return Err(NS_ERROR_UNEXPECTED);
   }
 
-  AutoFDClose raiiFd;
-  MOZ_TRY(mFile->OpenNSPRFileDesc(PR_WRONLY | PR_CREATE_FILE | PR_TRUNCATE,
-                                  0644, getter_Transfers(raiiFd)));
-  const auto fd = raiiFd.get();
+  size_t dataStart = 0;
+  {
+    AutoFDClose raiiFd;
+    MOZ_TRY(mFile->OpenNSPRFileDesc(PR_WRONLY | PR_CREATE_FILE | PR_TRUNCATE,
+                                    0644, getter_Transfers(raiiFd)));
+    const auto fd = raiiFd.get();
 
-  nsTArray<StartupCacheEntry::KeyValuePair> entries(mTable.count());
-  for (auto iter = mTable.iter(); !iter.done(); iter.next()) {
-    if (iter.get().value().mRequested) {
-      StartupCacheEntry::KeyValuePair kv(&iter.get().key(),
-                                         &iter.get().value());
-      entries.AppendElement(kv);
+    nsTArray<StartupCacheEntry::KeyValuePair> entries(mTable.count());
+    for (auto iter = mTable.iter(); !iter.done(); iter.next()) {
+      if (iter.get().value().mRequested) {
+        StartupCacheEntry::KeyValuePair kv(&iter.get().key(),
+                                           &iter.get().value());
+        entries.AppendElement(kv);
+      }
     }
-  }
 
-  if (entries.IsEmpty()) {
-    return Ok();
-  }
+    if (entries.IsEmpty()) {
+      return Ok();
+    }
 
-  entries.Sort(StartupCacheEntry::Comparator());
-  loader::OutputBuffer buf;
-  for (auto& e : entries) {
-    auto* key = e.first;
-    auto* value = e.second;
-    auto uncompressedSize = value->mUncompressedSize;
-    // Set the mHeaderOffsetInFile so we can go back and edit the offset.
-    value->mHeaderOffsetInFile = buf.cursor();
-    // Write a 0 offset/compressed size as a placeholder until we get the real
-    // offset after compressing.
-    buf.codeUint32(0);
-    buf.codeUint32(0);
-    buf.codeUint32(uncompressedSize);
-    buf.codeString(*key);
-  }
+    entries.Sort(StartupCacheEntry::Comparator());
+    loader::OutputBuffer buf;
+    for (auto& e : entries) {
+      auto* key = e.first;
+      auto* value = e.second;
+      auto uncompressedSize = value->mUncompressedSize;
+      // Set the mHeaderOffsetInFile so we can go back and edit the offset.
+      value->mHeaderOffsetInFile = buf.cursor();
+      // Write a 0 offset/compressed size as a placeholder until we get the real
+      // offset after compressing.
+      buf.codeUint32(0);
+      buf.codeUint32(0);
+      buf.codeUint32(uncompressedSize);
+      buf.codeString(*key);
+    }
 
-  uint8_t headerSize[4];
-  LittleEndian::writeUint32(headerSize, buf.cursor());
+    uint8_t headerSize[4];
+    LittleEndian::writeUint32(headerSize, buf.cursor());
 
-  MOZ_TRY(Write(fd, MAGIC, sizeof(MAGIC)));
-  MOZ_TRY(Write(fd, headerSize, sizeof(headerSize)));
-  size_t headerStart = sizeof(MAGIC) + sizeof(headerSize);
-  size_t dataStart = headerStart + buf.cursor();
-  MOZ_TRY(Seek(fd, dataStart));
+    MOZ_TRY(Write(fd, MAGIC, sizeof(MAGIC)));
+    MOZ_TRY(Write(fd, headerSize, sizeof(headerSize)));
+    size_t headerStart = sizeof(MAGIC) + sizeof(headerSize);
+    dataStart = headerStart + buf.cursor();
+    MOZ_TRY(Seek(fd, dataStart));
 
-  size_t offset = 0;
+    size_t offset = 0;
 
-  const size_t chunkSize = 1024 * 16;
-  LZ4FrameCompressionContext ctx(6,         /* aCompressionLevel */
-                                 chunkSize, /* aReadBufLen */
-                                 true,      /* aChecksum */
-                                 true);     /* aStableSrc */
-  size_t writeBufLen = ctx.GetRequiredWriteBufferLength();
-  auto writeBuffer = std::make_unique<char[]>(writeBufLen);
-  auto writeSpan = Span(writeBuffer.get(), writeBufLen);
+    const size_t chunkSize = 1024 * 16;
+    LZ4FrameCompressionContext ctx(6,         /* aCompressionLevel */
+                                   chunkSize, /* aReadBufLen */
+                                   true,      /* aChecksum */
+                                   true);     /* aStableSrc */
+    size_t writeBufLen = ctx.GetRequiredWriteBufferLength();
+    auto writeBuffer = std::make_unique<char[]>(writeBufLen);
+    auto writeSpan = Span(writeBuffer.get(), writeBufLen);
 
-  for (auto& e : entries) {
-    auto value = e.second;
-    value->mOffset = offset;
-    Span<const char> result =
-        MOZ_TRY(ctx.BeginCompressing(writeSpan).mapErr(MapLZ4ErrorToNsresult));
-    MOZ_TRY(Write(fd, result.Elements(), result.Length()));
-    offset += result.Length();
-
-    for (size_t i = 0; i < value->mUncompressedSize; i += chunkSize) {
-      size_t size = std::min(chunkSize, value->mUncompressedSize - i);
-      char* uncompressed = value->mData.get() + i;
-      result = MOZ_TRY(ctx.ContinueCompressing(Span(uncompressed, size))
-                           .mapErr(MapLZ4ErrorToNsresult));
+    for (auto& e : entries) {
+      auto value = e.second;
+      value->mOffset = offset;
+      Span<const char> result = MOZ_TRY(
+          ctx.BeginCompressing(writeSpan).mapErr(MapLZ4ErrorToNsresult));
       MOZ_TRY(Write(fd, result.Elements(), result.Length()));
       offset += result.Length();
+
+      for (size_t i = 0; i < value->mUncompressedSize; i += chunkSize) {
+        size_t size = std::min(chunkSize, value->mUncompressedSize - i);
+        char* uncompressed = value->mData.get() + i;
+        result = MOZ_TRY(ctx.ContinueCompressing(Span(uncompressed, size))
+                             .mapErr(MapLZ4ErrorToNsresult));
+        MOZ_TRY(Write(fd, result.Elements(), result.Length()));
+        offset += result.Length();
+      }
+
+      result = MOZ_TRY(ctx.EndCompressing().mapErr(MapLZ4ErrorToNsresult));
+      MOZ_TRY(Write(fd, result.Elements(), result.Length()));
+      offset += result.Length();
+      value->mCompressedSize = offset - value->mOffset;
+      MOZ_TRY(Seek(fd, dataStart + offset));
     }
 
-    result = MOZ_TRY(ctx.EndCompressing().mapErr(MapLZ4ErrorToNsresult));
-    MOZ_TRY(Write(fd, result.Elements(), result.Length()));
-    offset += result.Length();
-    value->mCompressedSize = offset - value->mOffset;
-    MOZ_TRY(Seek(fd, dataStart + offset));
+    for (auto& e : entries) {
+      auto value = e.second;
+      uint8_t* headerEntry = buf.Get() + value->mHeaderOffsetInFile;
+      LittleEndian::writeUint32(headerEntry, value->mOffset);
+      LittleEndian::writeUint32(headerEntry + sizeof(value->mOffset),
+                                value->mCompressedSize);
+    }
+    MOZ_TRY(Seek(fd, headerStart));
+    MOZ_TRY(Write(fd, buf.Get(), buf.cursor()));
   }
-
-  for (auto& e : entries) {
-    auto value = e.second;
-    uint8_t* headerEntry = buf.Get() + value->mHeaderOffsetInFile;
-    LittleEndian::writeUint32(headerEntry, value->mOffset);
-    LittleEndian::writeUint32(headerEntry + sizeof(value->mOffset),
-                              value->mCompressedSize);
-  }
-  MOZ_TRY(Seek(fd, headerStart));
-  MOZ_TRY(Write(fd, buf.Get(), buf.cursor()));
 
   mDirty = false;
   if (aWriteType == WriteType::RegularWrite) {
     mRegularWriteDone = true;
+    // Firefox ULTRA (Wave E, Point 3): Re-map the freshly written archive and
+    // release unborrowed heap copies so GetBuffer() decompresses on demand
+    // without holding 15+ MiB in Parent RAM forever.
+    if (!gShutdownInitiated && !mCacheData.initialized() &&
+        mCacheData.init(mFile).isOk()) {
+      mCacheEntriesBaseOffset = dataStart;
+#if defined(XP_LINUX)
+      (void)madvise(const_cast<uint8_t*>(mCacheData.get<uint8_t>().get()),
+                    mCacheData.size(), MADV_COLD);
+#elif defined(XP_DARWIN)
+      (void)madvise(const_cast<uint8_t*>(mCacheData.get<uint8_t>().get()),
+                    mCacheData.size(), MADV_DONTNEED);
+#endif
+      for (auto iter = mTable.iter(); !iter.done(); iter.next()) {
+        auto& value = iter.get().value();
+        if (!value.mBorrowed && value.mData && value.mCompressedSize > 0) {
+          value.mData = nullptr;
+        }
+      }
+    }
   }
 
   return Ok();
@@ -832,8 +862,41 @@ nsresult StartupCacheListener::Observe(nsISupports* subject, const char* topic,
     // should be a relatively rare event, but a user could do it an arbitrary
     // number of times.
     sc->CountAllowedInvalidation();
+  } else if (strcmp(topic, "ultra-parent-trim") == 0 ||
+             strcmp(topic, "memory-pressure") == 0) {
+    sc->TrimPostStartupMemory();
   }
   return NS_OK;
+}
+
+void StartupCache::TrimPostStartupMemory() {
+  if (gShutdownInitiated) {
+    return;
+  }
+  bool needWrite = false;
+  {
+    MutexAutoLock lock(mTableLock);
+    if (!mRegularWriteDone && mDirty) {
+      needWrite = true;
+    } else if (mCacheData.initialized()) {
+#if defined(XP_LINUX)
+      (void)madvise(const_cast<uint8_t*>(mCacheData.get<uint8_t>().get()),
+                    mCacheData.size(), MADV_COLD);
+#elif defined(XP_DARWIN)
+      (void)madvise(const_cast<uint8_t*>(mCacheData.get<uint8_t>().get()),
+                    mCacheData.size(), MADV_DONTNEED);
+#endif
+      for (auto iter = mTable.iter(); !iter.done(); iter.next()) {
+        auto& value = iter.get().value();
+        if (!value.mBorrowed && value.mData && value.mCompressedSize > 0) {
+          value.mData = nullptr;
+        }
+      }
+    }
+  }
+  if (needWrite) {
+    MaybeWriteOffMainThread(WriteType::RegularWrite);
+  }
 }
 
 nsresult StartupCache::GetDebugObjectOutputStream(

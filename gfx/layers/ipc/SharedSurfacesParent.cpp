@@ -401,6 +401,15 @@ bool SharedSurfacesParent::AgeAndExpireOneGeneration() {
 }
 
 /* static */
+void SharedSurfacesParent::ExpireAllMappings() {
+  for (uint32_t i = 0; i < 4; ++i) {
+    if (!AgeAndExpireOneGeneration()) {
+      break;
+    }
+  }
+}
+
+/* static */
 void SharedSurfacesParent::ExpireMap(
     nsTArray<RefPtr<SourceSurfaceSharedDataWrapper>>& aExpired) {
   // The surfaces may have lost their last consumer after being taken out of

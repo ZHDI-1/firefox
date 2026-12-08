@@ -2862,6 +2862,17 @@ void JSObject::addSizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf,
   } else if (is<SharedArrayBufferObject>()) {
     SharedArrayBufferObject::addSizeOfExcludingThis(this, mallocSizeOf, info,
                                                     runtimeSizes);
+  } else if (is<FixedLengthTypedArrayObject>()) {
+    // Firefox ULTRA (Wave E, Point 1): Account for unbuffered malloced
+    // TypedArray elements (MemoryUse::TypedArrayElements) so large
+    // `new Uint8Array(N)` allocations are not dumped into heap-unclassified.
+    const auto& ta = as<FixedLengthTypedArrayObject>();
+    if (!ta.hasBuffer() && !ta.hasInlineElements()) {
+      void* elems = ta.elements();
+      if (elems && !zone()->runtimeFromMainThread()->gc.nursery().isInside(elems)) {
+        info->objectsMallocHeapMisc += mallocSizeOf(elems);
+      }
+    }
   } else if (is<GlobalObject>()) {
     as<GlobalObject>().addSizeOfData(mallocSizeOf, info);
   } else if (is<WeakCollectionObject>()) {

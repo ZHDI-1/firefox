@@ -422,6 +422,11 @@ class ScriptPreloader : public nsIObserver,
 
   void CacheWriteComplete();
 
+  // Firefox ULTRA (Wave E, Point 3): Release in-memory XDR buffers and Stencils
+  // once they have been safely written to disk so Parent does not keep 17+ MiB
+  // of saved-scripts pinned for the entire browser lifetime.
+  void DropWrittenScriptData();
+
   void FinishContentStartup();
 
   // Returns true if scripts added to the cache now will be encoded and

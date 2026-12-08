@@ -1070,6 +1070,10 @@ extern JS_PUBLIC_API void SetColdBufferReleaseCallback(
     ColdBufferLifecycleCallback cb);
 extern JS_PUBLIC_API void SetColdBufferTouchCallback(
     ColdBufferLifecycleCallback cb);
+extern JS_PUBLIC_API void NotifyColdBufferReleased(void* data,
+                                                   size_t byteLength);
+extern JS_PUBLIC_API void NotifyColdBufferTouched(void* data,
+                                                  size_t byteLength);
 extern JS_PUBLIC_API void ForEachColdArrayBuffer(JSContext* cx,
                                                  JS::Realm* realm,
                                                  size_t minBytes,

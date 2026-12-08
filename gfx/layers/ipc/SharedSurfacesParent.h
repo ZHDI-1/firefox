@@ -91,6 +91,10 @@ class SharedSurfacesParent final {
 
   static bool AgeAndExpireOneGeneration();
 
+  // Firefox ULTRA (Wave E, Point 2): Immediately expire all tracked read-only
+  // mappings across generations on memory pressure / parent trim.
+  static void ExpireAllMappings();
+
  private:
   friend class CompositorManagerParent;
   friend class gfx::SourceSurfaceSharedDataWrapper;

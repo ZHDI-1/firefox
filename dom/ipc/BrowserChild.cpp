@@ -94,6 +94,10 @@
 #ifdef MOZ_MEMORY
 #  include "mozmemory.h"
 #endif
+#ifdef MOZ_PHC
+#  include "PHC.h"
+#endif
+#include "mozilla/StaticPrefs_memory.h"
 #include "nsDocShell.h"
 #include "nsDocShellLoadState.h"
 #include "nsDragServiceProxy.h"
@@ -3185,6 +3189,16 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
   if (aLevel == 0) {
     ColdMemoryCompressor::ThawForOwner(ownerId);
     if (inner) {
+      constexpr uint64_t kBFCacheColdOwnerTag = (uint64_t(1) << 62);
+      ColdMemoryCompressor::ThawForOwner(kBFCacheColdOwnerTag |
+                                         inner->WindowID());
+    }
+#ifdef MOZ_PHC
+    if (StaticPrefs::memory_phc_enabled()) {
+      mozilla::phc::SetPHCState(mozilla::phc::Enabled);
+    }
+#endif
+    if (inner) {
       AutoJSAPI jsapi;
       if (jsapi.Init(inner)) {
         JS_SetGCParameter(jsapi.cx(), JSGC_MAX_NURSERY_BYTES,
@@ -3227,6 +3241,9 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
 
   // L1: Shed-Transient (RDL, TextRuns, RuleTree, decoded image surfaces).
   if (aLevel >= 1 && mHibernationLevel < 1) {
+    if (mPuppetWidget && mPuppetWidget->HasWindowRenderer()) {
+      ClearCachedResources();
+    }
     if (presShell) {
       presShell->ShedTransientState(/* aClearTextRuns = */ true);
     }
@@ -3259,6 +3276,11 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
     }
     const bool allHidden = !HasAnyVisibleBrowserChildInProcess();
     if (allHidden) {
+#ifdef MOZ_PHC
+      // Stop allocating new 16 KiB PHC guard-isolated slots while this content
+      // process has zero visible tabs; existing PHC slots still free cleanly.
+      mozilla::phc::SetPHCState(mozilla::phc::OnlyFree);
+#endif
       image::SurfaceCache::DiscardAll();
       if (inner) {
         AutoJSAPI jsapi;

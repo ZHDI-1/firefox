@@ -266,6 +266,7 @@ ScriptPreloader::ScriptPreloader(AutoMemMap* cacheData)
     // as idle tasks for the first browser window have completed.
     obs->AddObserver(this, STARTUP_COMPLETE_TOPIC, false);
     obs->AddObserver(this, CACHE_WRITE_TOPIC, false);
+    obs->AddObserver(this, "ultra-parent-trim", false);
   }
 
   obs->AddObserver(this, XPCOM_SHUTDOWN_TOPIC, false);
@@ -416,6 +417,22 @@ nsresult ScriptPreloader::Observe(nsISupports* subject, const char* topic,
     FinishPendingParses(mal);
   } else if (!strcmp(topic, CACHE_INVALIDATE_TOPIC)) {
     InvalidateCache();
+  } else if (!strcmp(topic, "ultra-parent-trim")) {
+    if (XRE_IsParentProcess() && mStartupFinished) {
+      if (!mStartupHasAdvancedToCacheWritingStage) {
+        mStartupHasAdvancedToCacheWritingStage = true;
+      }
+      if (mChildCache && !mSaveComplete && !mSaveThread) {
+        // Do not wait forever for optional child process types (e.g. extension)
+        // that may never launch in this session; flush to disk now so heap
+        // stencils can be released.
+        mChildCache->mRequiredChildProcessStencils =
+            mChildCache->mReceivedChildProcessStencils;
+        StartCacheWriteIfReady();
+      } else if (mSaveComplete) {
+        DropWrittenScriptData();
+      }
+    }
   }
 
   return NS_OK;
@@ -955,6 +972,54 @@ void ScriptPreloader::CacheWriteComplete() {
 
   nsCOMPtr<nsIAsyncShutdownClient> barrier = GetShutdownBarrier();
   barrier->RemoveBlocker(this);
+
+  DropWrittenScriptData();
+}
+
+void ScriptPreloader::DropWrittenScriptData() {
+  AssertIsOnMainThread();
+  if (!mSaveComplete || mSaveThread) {
+    return;
+  }
+
+  auto dropCache = [](ScriptPreloader* cache) {
+    if (!cache) {
+      return;
+    }
+    MonitorAutoLock mal(cache->mMonitor);
+    for (auto iter = cache->mScripts.Iter(); !iter.Done(); iter.Next()) {
+      CachedStencil* script = iter.Data().get();
+      if (!script) {
+        continue;
+      }
+      if (script->mStencil && !JS::StencilIsBorrowed(script->mStencil)) {
+        script->FreeData();
+      }
+      script->mStencil = nullptr;
+      if (script->HasArray() || script->HasBuffer()) {
+        script->FreeData();
+      }
+    }
+#if defined(XP_LINUX)
+    if (cache->mCacheData && cache->mCacheData->initialized()) {
+      uint8_t* ptr =
+          const_cast<uint8_t*>(cache->mCacheData->get<uint8_t>().get());
+      (void)madvise(ptr, cache->mCacheData->size(), MADV_COLD);
+    }
+#elif defined(XP_DARWIN)
+    if (cache->mCacheData && cache->mCacheData->initialized()) {
+      uint8_t* ptr =
+          const_cast<uint8_t*>(cache->mCacheData->get<uint8_t>().get());
+      (void)madvise(ptr, cache->mCacheData->size(), MADV_DONTNEED);
+    }
+#endif
+  };
+
+  dropCache(this);
+  if (mChildCache) {
+    mChildCache->mSaveComplete = true;
+    dropCache(mChildCache);
+  }
 }
 
 void ScriptPreloader::NoteStencil(const nsCString& url,

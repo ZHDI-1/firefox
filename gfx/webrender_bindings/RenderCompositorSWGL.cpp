@@ -200,6 +200,12 @@ void RenderCompositorSWGL::StartCompositing(
 
 void RenderCompositorSWGL::CommitMappedBuffer(bool aDirty) {
   if (!mDT) {
+    // Firefox ULTRA (Wave E, Point 3): Even when mDT is null (headless or
+    // occluded window), StartCompositing installed a temporary default
+    // framebuffer via wr_swgl_init_default_framebuffer(..., 0, nullptr).
+    // Release it here instead of leaking it across idle frames!
+    wr_swgl_init_default_framebuffer(mContext, 0, 0, 0, 0, 0, nullptr);
+    mSurface = nullptr;
     mDirtyRegion.SetEmpty();
     return;
   }

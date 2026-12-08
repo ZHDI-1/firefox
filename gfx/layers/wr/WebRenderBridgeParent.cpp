@@ -319,6 +319,37 @@ class WebRenderBridgeParent::ScheduleSharedSurfaceRelease final
   nsTArray<wr::ExternalImageKeyPair> mSurfaces;
 };
 
+// Firefox ULTRA (Wave E, Point 2): Dispatches back to CompositorThread once
+// WebRender confirms a ClearDisplayList or hidden-pipeline resource delete has
+// reached FrameRendered/SceneBuilt so held SharedSurfaces are released
+// immediately instead of leaking compositor_ref:1 until tab close.
+class FlushClearedPipelineNotification final : public wr::NotificationHandler {
+ public:
+  FlushClearedPipelineNotification(WebRenderBridgeParent* aWrBridge,
+                                   const wr::Epoch& aClearedEpoch,
+                                   bool aMarkRendered)
+      : mWrBridge(aWrBridge),
+        mClearedEpoch(aClearedEpoch),
+        mMarkRendered(aMarkRendered) {}
+
+  void Notify(wr::Checkpoint) override {
+    if (auto* ct = CompositorThread()) {
+      RefPtr<WebRenderBridgeParent> bridge = std::move(mWrBridge);
+      wr::Epoch epoch = mClearedEpoch;
+      bool markRendered = mMarkRendered;
+      ct->Dispatch(NS_NewRunnableFunction(
+          "FlushClearedPipelineExternalImages", [bridge, epoch, markRendered]() {
+            bridge->FlushClearedPipelineExternalImages(epoch, markRendered);
+          }));
+    }
+  }
+
+ private:
+  RefPtr<WebRenderBridgeParent> mWrBridge;
+  wr::Epoch mClearedEpoch;
+  bool mMarkRendered;
+};
+
 class MOZ_STACK_CLASS AutoWebRenderBridgeParentAsyncMessageSender final {
  public:
   explicit AutoWebRenderBridgeParentAsyncMessageSender(
@@ -1232,6 +1263,19 @@ void WebRenderBridgeParent::ObserveSharedSurfaceRelease(
   }
 }
 
+void WebRenderBridgeParent::FlushClearedPipelineExternalImages(
+    const wr::Epoch& aClearedEpoch, bool aMarkRendered) {
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  if (mDestroyed || !mLateInit || !mLateInit->mAsyncImageManager) {
+    return;
+  }
+  mLateInit->mAsyncImageManager->FlushPipelineExternalImages(
+      mPipelineId, mPipelineGeneration, aClearedEpoch);
+  if (aMarkRendered && mDisplayListCleared) {
+    mClearedDisplayListRendered = true;
+  }
+}
+
 mozilla::ipc::IPCResult WebRenderBridgeParent::RecvUpdateResources(
     const wr::IdNamespace& aIdNamespace,
     nsTArray<OpUpdateResource>&& aResourceUpdates,
@@ -1264,6 +1308,16 @@ mozilla::ipc::IPCResult WebRenderBridgeParent::RecvUpdateResources(
   if (!txn.IsResourceUpdatesEmpty() || txn.IsRenderedFrameInvalidated()) {
     // There are resource updates, then we update Epoch of transaction.
     txn.UpdateEpoch(mPipelineId, mWrEpoch);
+    if (mDisplayListCleared) {
+      // Hidden tab whose display list is already empty: flush held external
+      // images as soon as this transaction passes SceneBuilt (if already
+      // rendered empty) or FrameRendered.
+      wr::Checkpoint when = mClearedDisplayListRendered
+                                ? wr::Checkpoint::SceneBuilt
+                                : wr::Checkpoint::FrameRendered;
+      txn.Notify(when, std::make_unique<FlushClearedPipelineNotification>(
+                           this, mWrEpoch, !mClearedDisplayListRendered));
+    }
     mLateInit->mAsyncImageManager->SetWillGenerateFrame();
     ScheduleGenerateFrame(wr::RenderReasons::RESOURCE_UPDATE);
   } else {
@@ -1661,6 +1715,8 @@ mozilla::ipc::IPCResult WebRenderBridgeParent::RecvSetDisplayList(
   wr::Epoch wrEpoch = GetNextWrEpoch();
 
   mReceivedDisplayList = true;
+  mDisplayListCleared = false;
+  mClearedDisplayListRendered = false;
 
   if (aDisplayList.mScrollData && aDisplayList.mScrollData->IsFirstPaint()) {
     mIsFirstPaint = true;
@@ -2468,10 +2524,16 @@ mozilla::ipc::IPCResult WebRenderBridgeParent::RecvClearCachedResources() {
   }
 
   // Clear resources
+  wr::Epoch clearEpoch = GetNextWrEpoch();
+  mDisplayListCleared = true;
+  mClearedDisplayListRendered = false;
   wr::TransactionBuilder txn(mLateInit->mApi);
   txn.SetLowPriority(true);
-  txn.ClearDisplayList(GetNextWrEpoch(), mLateInit->mIdNamespace, mPipelineId);
+  txn.ClearDisplayList(clearEpoch, mLateInit->mIdNamespace, mPipelineId);
   MaybeNotifyOfLayers(txn, false);
+  txn.Notify(wr::Checkpoint::FrameRendered,
+             std::make_unique<FlushClearedPipelineNotification>(
+                 this, clearEpoch, /* aMarkRendered = */ true));
   mLateInit->mApi->SendTransaction(txn);
 
   // Schedule generate frame to clean up Pipeline

@@ -49,6 +49,7 @@
 #include "mozilla/BaseProfilerMarkersPrerequisites.h"
 #include "mozilla/BasicEvents.h"
 #include "mozilla/CallState.h"
+#include "mozilla/ColdMemoryCompressor.h"
 #include "mozilla/Components.h"
 #include "mozilla/CycleCollectedJSContext.h"
 #include "mozilla/DOMEventTargetHelper.h"
@@ -5920,6 +5921,21 @@ void nsGlobalWindowInner::FreezeInternal(bool aIncludeSubWindows) {
     mClientSource->Freeze();
   }
 
+  // Firefox ULTRA (Wave E, Point 1): Immediately cold-compress large JS
+  // ArrayBuffers, TypedArrays, and Wasm memories of windows frozen in BFCache.
+  // No JS can execute while frozen, and ThawInternal restores them byte-exact
+  // before any pageshow event fires.
+  {
+    constexpr uint64_t kBFCacheColdOwnerTag = (uint64_t(1) << 62);
+    dom::AutoJSAPI jsapi;
+    if (jsapi.Init(this)) {
+      JSContext* cx = jsapi.cx();
+      JS::Realm* realm = JS::GetCurrentRealmOrNull(cx);
+      ColdMemoryCompressor::CompressRealmBuffers(
+          cx, realm, kBFCacheColdOwnerTag | WindowID(), 32 * 1024);
+    }
+  }
+
   NotifyGlobalFrozen();
 }
 
@@ -5944,6 +5960,13 @@ void nsGlobalWindowInner::ThawInternal(bool aIncludeSubWindows) {
   MOZ_ASSERT(mSuspendDepth >= mFreezeDepth);
   if (mFreezeDepth != 0) {
     return;
+  }
+
+  // Restore any cold-compressed BFCache buffers before thawing timers/workers
+  // or firing pageshow.
+  {
+    constexpr uint64_t kBFCacheColdOwnerTag = (uint64_t(1) << 62);
+    ColdMemoryCompressor::ThawForOwner(kBFCacheColdOwnerTag | WindowID());
   }
 
   if (mClientSource) {

@@ -2016,20 +2016,15 @@ impl ResourceCache {
             }
         }
 
-        // Mesure rasterized blobs.
-        // TODO(gw): Temporarily disabled while we roll back a crash. We can re-enable
-        //           these when that crash is fixed.
-        /*
-        for (_, image) in self.rasterized_blob_images.iter() {
-            let mut accumulate = |b: &RasterizedBlobImage| {
-                report.rasterized_blobs += unsafe { op(b.data.as_ptr() as *const c_void) };
-            };
-            match image {
-                RasterizedBlob::Tiled(map) => map.values().for_each(&mut accumulate),
-                RasterizedBlob::NonTiled(vec) => vec.iter().for_each(&mut accumulate),
-            };
+        // Measure rasterized blobs safely (guard against zero-capacity Vecs
+        // whose data pointer is NonNull::dangling()).
+        for (_, tiles) in self.rasterized_blob_images.iter() {
+            for b in tiles.values() {
+                if b.data.capacity() > 0 {
+                    report.rasterized_blobs += unsafe { op(b.data.as_ptr() as *const c_void) };
+                }
+            }
         }
-        */
 
         report
     }

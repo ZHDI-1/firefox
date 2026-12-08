@@ -14,6 +14,7 @@
 #include "FrameAnimator.h"
 #include "IDecodingTask.h"
 #include "ISurfaceProvider.h"
+#include "mozilla/Atomics.h"
 #include "mozilla/UniquePtr.h"
 
 namespace mozilla {
@@ -121,6 +122,9 @@ class AnimationSurfaceProvider final : public ISurfaceProvider,
 
   /// The frames of this animation, in order.
   UniquePtr<AnimationFrameBuffer> mFrames;
+
+  /// Atomic snapshot of retained frame count for lock-free LogicalSizeInBytes().
+  Atomic<size_t, Relaxed> mRetainedFrameCount{3};
 
   /// Whether the current frame was requested for display since the last time we
   /// advanced the animation.

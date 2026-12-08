@@ -137,6 +137,14 @@ impl BlobTilePool {
             });
         }
     }
+
+    /// Aggressively release all unused blob tile buffers under memory pressure.
+    pub fn clear_unused(&mut self) {
+        for bucket in &mut self.buckets {
+            bucket.retain(|buffer| Arc::strong_count(buffer) > 1);
+            bucket.shrink_to_fit();
+        }
+    }
 }
 
 

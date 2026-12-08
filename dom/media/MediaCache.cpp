@@ -121,6 +121,7 @@ void MediaCacheFlusher::RegisterMediaCache(MediaCache* aMediaCache) {
                                    true);
       observerService->AddObserver(gMediaCacheFlusher,
                                    "cacheservice:empty-cache", true);
+      observerService->AddObserver(gMediaCacheFlusher, "memory-pressure", true);
       observerService->AddObserver(
           gMediaCacheFlusher, "contentchild:network-link-type-changed", true);
       observerService->AddObserver(gMediaCacheFlusher,
@@ -166,6 +167,9 @@ class MediaCache {
 
   // Brutally flush the cache contents. Main thread only.
   void Flush();
+
+  // Trim unpinned blocks or flush idle caches under memory pressure.
+  void TrimForMemoryPressure();
 
   // Close all streams associated with private browsing windows. This will
   // also remove the blocks from the cache since we don't want to leave any
@@ -527,6 +531,12 @@ MediaCacheFlusher::Observe(nsISupports* aSubject, char const* aTopic,
     }
     return NS_OK;
   }
+  if (strcmp(aTopic, "memory-pressure") == 0) {
+    for (MediaCache* mc : mMediaCaches) {
+      mc->TrimForMemoryPressure();
+    }
+    return NS_OK;
+  }
   if (strcmp(aTopic, "contentchild:network-link-type-changed") == 0 ||
       strcmp(aTopic, NS_NETWORK_LINK_TYPE_TOPIC) == 0) {
     MediaCache::UpdateOnCellular();
@@ -736,6 +746,43 @@ void MediaCache::Flush() {
         self->FlushInternal(lock);
         // Ensure MediaCache is deleted on the main thread.
         NS_ReleaseOnMainThread("MediaCache::Flush", self.forget());
+      });
+  sThread->Dispatch(r.forget());
+}
+
+void MediaCache::TrimForMemoryPressure() {
+  MOZ_ASSERT(NS_IsMainThread());
+  nsCOMPtr<nsIRunnable> r = NS_NewRunnableFunction(
+      "MediaCache::TrimForMemoryPressure",
+      [self = RefPtr<MediaCache>(this)]() mutable {
+        AutoLock lock(self->mMonitor);
+        bool anyPinned = false;
+        for (MediaCacheStream* s : self->mStreams) {
+          if (s->mPinCount > 0) {
+            anyPinned = true;
+            break;
+          }
+        }
+        if (!anyPinned) {
+          self->FlushInternal(lock);
+        } else {
+          // Even when a stream is pinned, drop played blocks from index to
+          // shrink cache footprint under memory pressure.
+          for (MediaCacheStream* s : self->mStreams) {
+            int32_t block = s->mPlayedBlocks.GetFirstBlock();
+            while (block >= 0) {
+              int32_t next = s->mPlayedBlocks.GetNextBlock(block);
+              if (next == block) {
+                next = -1;
+              }
+              self->FreeBlock(lock, block);
+              block = next;
+            }
+          }
+          self->Truncate();
+        }
+        NS_ReleaseOnMainThread("MediaCache::TrimForMemoryPressure",
+                               self.forget());
       });
   sThread->Dispatch(r.forget());
 }

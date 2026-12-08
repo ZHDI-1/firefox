@@ -1691,20 +1691,15 @@ void JemallocStats(jemalloc_stats_t* aStats, jemalloc_bin_stats_t* aBinStats) {
   PHC::sPHC->GetMemoryUsage(mem_info);
   aStats->allocated += mem_info.mAllocatedBytes;
   aStats->waste += mem_info.mFragmentationBytes;
-  aStats->mapped += PHC::sRegion.ReservedBytes() - mem_info.mAllocatedBytes -
-                    mem_info.mFragmentationBytes;
+  // PHC::sRegion.ReservedBytes() covers all allocated, fragmented, and guard
+  // pages in PHC's virtual reservation. Do not subtract allocated/fragmentation
+  // here, because JemallocHeapReporter computes decommitted as mapped minus
+  // allocated/waste/dirty/fresh/madvised/bookkeeping/bin_unused.
+  aStats->mapped += PHC::sRegion.ReservedBytes();
 
-  // guards is the gap between `allocated` and `mapped`. In some ways this
-  // almost fits into aStats->wasted since it feels like wasted memory. However
-  // wasted should only include committed memory and these guard pages are
-  // uncommitted. Therefore we don't include it anywhere.
-  // size_t guards = mapped - allocated;
-
-  // aStats.page_cache and aStats.bin_unused are left unchanged because PHC
-  // doesn't have anything corresponding to those.
-
-  // The metadata is `bookkeeping`.
-  aStats->bookkeeping += mem_info.mMetadataBytes;
+  // PHC metadata (mAllocPages BaseArray) is allocated via BaseAlloc and is
+  // already included in sBaseAlloc.GetStats().mCommitted -> aStats->bookkeeping.
+  // Do not double-count mem_info.mMetadataBytes here.
 }
 
 bool JemallocPtrInfo(const void* aPtr, jemalloc_ptr_info_t* aInfo,

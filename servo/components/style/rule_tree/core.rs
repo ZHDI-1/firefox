@@ -56,7 +56,7 @@ impl MallocSizeOf for RuleTree {
         while let Some(node) = stack.pop() {
             n += unsafe { ops.malloc_size_of(&*node.p) };
             let children = node.p.children.read();
-            children.shallow_size_of(ops);
+            n += children.shallow_size_of(ops);
             for c in &*children {
                 stack.push(unsafe { c.upgrade() });
             }

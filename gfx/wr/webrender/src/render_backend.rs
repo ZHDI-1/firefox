@@ -422,8 +422,11 @@ impl ScratchBuffer {
     }
 
     pub fn memory_pressure(&mut self) {
-        // TODO: causes browser chrome test crashes on windows.
-        //self.primitive = Default::default();
+        // Clear only transient per-frame primitive scratch and retained debug
+        // messages, preserving `self.primitive.scene` which persists until the
+        // next scene swap.
+        self.primitive.frame = Default::default();
+        self.primitive.retained = Default::default();
         self.picture = Default::default();
         self.frame = Default::default();
         self.clip_store = Default::default();
@@ -1583,6 +1586,10 @@ impl RenderBackend {
                 for (_, doc) in &mut self.documents {
                     doc.scratch.memory_pressure();
                 }
+
+                // Forward memory pressure to scene builder threads to release
+                // unused BlobTilePool buffers and recycled scene allocations.
+                let _ = self.scene_tx.send(SceneBuilderRequest::MemoryPressure);
 
                 for win in self.windows.values_mut() {
                     win.resource_cache.clear(ClearCache::all());

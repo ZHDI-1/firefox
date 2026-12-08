@@ -195,19 +195,11 @@ bool AnimationSurfaceProvider::IsFullyDecoded() const {
 }
 
 size_t AnimationSurfaceProvider::LogicalSizeInBytes() const {
-  // When decoding animated images, we need at most three live surfaces: the
-  // composited surface, the previous composited surface for
-  // DisposalMethod::RESTORE_PREVIOUS, and the surface we're currently decoding
-  // into. The composited surfaces are always BGRA. Although the surface we're
-  // decoding into may be paletted, and may be smaller than the real size of the
-  // image, we assume the worst case here.
-  // XXX(seth): Note that this is actually not accurate yet; we're storing the
-  // full sequence of frames, not just the three live surfaces mentioned above.
-  // Unfortunately there's no way to know in advance how many frames an
-  // animation has, so we really can't do better here. This will become correct
-  // once bug 1289954 is complete.
   IntSize size = GetSurfaceKey().Size();
-  return 3 * size.width * size.height * sizeof(uint32_t);
+  const size_t frames = std::max<size_t>(3, mRetainedFrameCount.load());
+  const size_t frameBytes =
+      size_t(size.width) * size_t(size.height) * sizeof(uint32_t);
+  return frames * frameBytes;
 }
 
 void AnimationSurfaceProvider::AddSizeOfExcludingThis(
@@ -293,6 +285,7 @@ bool AnimationSurfaceProvider::CheckForNewFrameAtYield() {
 
   bool justGotFirstFrame = false;
   bool continueDecoding = false;
+  bool costChanged = false;
 
   {
     MutexAutoLock lock(mFramesMutex);
@@ -340,9 +333,18 @@ bool AnimationSurfaceProvider::CheckForNewFrameAtYield() {
         break;
     }
 
+    // Update retained frame count for accurate SurfaceCache cost accounting.
+    size_t frameCount = mFrames->Size();
+    size_t trackedFrames =
+        mFrames->MayDiscard()
+            ? std::max<size_t>(3, mFrames->Batch() + 2)
+            : std::max<size_t>(3, frameCount);
+    if (trackedFrames != mRetainedFrameCount.exchange(trackedFrames)) {
+      costChanged = true;
+    }
+
     // We only want to handle the first frame if it is the first pass for the
     // animation decoder. The owning image will be cleared after that.
-    size_t frameCount = mFrames->Size();
     if (frameCount == 1 && mImage) {
       justGotFirstFrame = true;
     }
@@ -350,6 +352,8 @@ bool AnimationSurfaceProvider::CheckForNewFrameAtYield() {
 
   if (justGotFirstFrame) {
     AnnounceSurfaceAvailable();
+  } else if (costChanged && !Availability().IsPlaceholder()) {
+    SurfaceCache::UpdateCost(GetImageKey(), GetSurfaceKey());
   }
 
   return continueDecoding;
@@ -361,6 +365,7 @@ bool AnimationSurfaceProvider::CheckForNewFrameAtTerminalState() {
 
   bool justGotFirstFrame = false;
   bool continueDecoding;
+  bool costChanged = false;
 
   {
     MutexAutoLock lock(mFramesMutex);
@@ -410,6 +415,14 @@ bool AnimationSurfaceProvider::CheckForNewFrameAtTerminalState() {
     continueDecoding =
         mFrames->MarkComplete(mDecoder->GetFirstFrameRefreshArea());
 
+    size_t trackedFrames =
+        mFrames->MayDiscard()
+            ? std::max<size_t>(3, mFrames->Batch() + 2)
+            : std::max<size_t>(3, mFrames->Size());
+    if (trackedFrames != mRetainedFrameCount.exchange(trackedFrames)) {
+      costChanged = true;
+    }
+
     // We only want to handle the first frame if it is the first pass for the
     // animation decoder. The owning image will be cleared after that.
     if (mFrames->Size() == 1 && mImage) {
@@ -419,6 +432,8 @@ bool AnimationSurfaceProvider::CheckForNewFrameAtTerminalState() {
 
   if (justGotFirstFrame) {
     AnnounceSurfaceAvailable();
+  } else if (costChanged && !Availability().IsPlaceholder()) {
+    SurfaceCache::UpdateCost(GetImageKey(), GetSurfaceKey());
   }
 
   return continueDecoding;

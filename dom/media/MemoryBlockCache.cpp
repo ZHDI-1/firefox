@@ -72,18 +72,9 @@ bool MemoryBlockCache::EnsureBufferCanContain(size_t aContentLength) {
   }
   // Need larger buffer. If we are allowed more memory, attempt to re-allocate.
   const size_t extra = desiredLength - initialLength;
-  // Only check the very first allocation against the combined MemoryBlockCache
-  // limit. Further growths will always be allowed, assuming MediaCache won't
-  // go over GetMaxBlocks() by too much.
-  if (initialLength == 0) {
-    // Note: There is a small race between testing `atomic + extra > limit` and
-    // committing to it with `atomic += extra` below; but this is acceptable, as
-    // in the worst case it may allow a small number of buffers to go past the
-    // limit.
-    // The alternative would have been to reserve the space first with
-    // `atomic += extra` and then undo it with `atomic -= extra` in case of
-    // failure; but this would have meant potentially preventing other (small
-    // but successful) allocations.
+  // Always check every allocation/growth against the combined MemoryBlockCache
+  // limit so repeated growths cannot bypass the cap.
+  {
     static const size_t sysmem =
         std::max<size_t>(PR_GetPhysicalMemorySize(), 32 * 1024 * 1024);
     const size_t limit = std::min(
@@ -137,8 +128,12 @@ nsresult MemoryBlockCache::Init() {
 void MemoryBlockCache::Flush() {
   LOG("Flush()");
   MutexAutoLock lock(mMutex);
-  MOZ_ASSERT(mBuffer.Length() >= mInitialContentLength);
-  memset(mBuffer.Elements(), 0, mBuffer.Length());
+  const size_t oldLen = mBuffer.Length();
+  if (oldLen > 0) {
+    MOZ_ASSERT(gCombinedSizes >= oldLen);
+    gCombinedSizes -= oldLen;
+    mBuffer.Clear();
+  }
   mHasGrown = false;
 }
 

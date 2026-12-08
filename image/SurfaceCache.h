@@ -443,6 +443,14 @@ struct SurfaceCache {
   static void DiscardAll();
 
   /**
+   * Re-computes and updates the tracked cost of an existing cached surface
+   * (e.g., when an AnimationSurfaceProvider retains additional frames or
+   * switches to discarding mode).
+   */
+  static void UpdateCost(const ImageKey aImageKey,
+                         const SurfaceKey& aSurfaceKey);
+
+  /**
    * Calls Reset on the ISurfaceProvider (which is currently only implemented
    * for AnimationSurfaceProvider). This is needed because we need to call Reset
    * on AnimationSurfaceProvider while they are in placeholder status and there

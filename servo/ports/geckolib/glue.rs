@@ -2070,8 +2070,10 @@ pub unsafe extern "C" fn Servo_StyleSet_FlushStyleSheets(
                 .cascade_data_difference
                 .merge_with(shadow_invalidations.cascade_data_difference);
         }
-        data.stylist.remove_unique_author_data_cache_entries();
     }
+    // Always prune orphaned author_data_cache entries even after the last
+    // ShadowRoot with unique styles has been detached.
+    data.stylist.remove_unique_author_data_cache_entries();
 
     // TODO(emilio): consider merging the existing stylesheet invalidation machinery into the
     // `CascadeDataDifference`.

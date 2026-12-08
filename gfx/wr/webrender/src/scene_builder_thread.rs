@@ -114,6 +114,8 @@ pub enum SceneBuilderRequest {
     SetFrameBuilderConfig(RenderBackendId, FrameBuilderConfig),
     SetParameter(RenderBackendId, Parameter),
     ReportMemory(Box<MemoryReport>, SyncSender<Box<MemoryReport>>),
+    /// Release unused blob tile buffers and recycled scene allocations under memory pressure.
+    MemoryPressure,
     /// Install or clear the scene-builder hooks for the given window.
     /// `Some(hooks)` registers them (`hooks.register()` is invoked on the
     /// SB thread, which is the correct thread for APZ's
@@ -592,6 +594,10 @@ impl SceneBuilderThread {
                 Ok(SceneBuilderRequest::ReportMemory(mut report, tx)) => {
                     (*report) += self.report_memory();
                     tx.send(report).unwrap();
+                }
+                Ok(SceneBuilderRequest::MemoryPressure) => {
+                    self.tile_pool.clear_unused();
+                    self.recycler.recycle_built_scene();
                 }
                 Ok(SceneBuilderRequest::SetFrameBuilderConfig(backend_id, cfg)) => {
                     self.window_configs.insert(backend_id, cfg);
@@ -1315,6 +1321,10 @@ impl LowPrioritySceneBuilderThread {
                         .collect();
                     self.tx.send(SceneBuilderRequest::Transactions(txns)).unwrap();
                     self.tile_pool.cleanup();
+                }
+                Ok(SceneBuilderRequest::MemoryPressure) => {
+                    self.tile_pool.clear_unused();
+                    let _ = self.tx.send(SceneBuilderRequest::MemoryPressure);
                 }
                 Ok(SceneBuilderRequest::ShutDown(sync)) => {
                     self.tx.send(SceneBuilderRequest::ShutDown(sync)).unwrap();

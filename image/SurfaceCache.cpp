@@ -123,7 +123,7 @@ class CachedSurface {
   NS_INLINE_DECL_THREADSAFE_REFCOUNTING(CachedSurface)
 
   explicit CachedSurface(NotNull<ISurfaceProvider*> aProvider)
-      : mProvider(aProvider), mIsLocked(false) {}
+      : mProvider(aProvider), mTrackedCost(0), mIsLocked(false) {}
 
   DrawableSurface GetDrawableSurface() const {
     if (MOZ_UNLIKELY(IsPlaceholder())) {
@@ -175,6 +175,13 @@ class CachedSurface {
     return image::CostEntry(WrapNotNull(this), mProvider->LogicalSizeInBytes());
   }
 
+  CostEntry GetTrackedCostEntry() {
+    return image::CostEntry(WrapNotNull(this), mTrackedCost);
+  }
+
+  void SetTrackedCost(Cost aCost) { mTrackedCost = aCost; }
+  Cost GetTrackedCost() const { return mTrackedCost; }
+
   size_t ShallowSizeOfIncludingThis(MallocSizeOf aMallocSizeOf) const {
     return aMallocSizeOf(this) + aMallocSizeOf(mProvider.get());
   }
@@ -223,6 +230,7 @@ class CachedSurface {
  private:
   nsExpirationState mExpirationState;
   NotNull<RefPtr<ISurfaceProvider>> mProvider;
+  Cost mTrackedCost;
   bool mIsLocked;
 };
 
@@ -920,15 +928,21 @@ class SurfaceCacheImpl final : public nsIMemoryReporter {
 
   bool StartTracking(NotNull<CachedSurface*> aSurface,
                      const StaticMutexAutoLock& aAutoLock) {
-    CostEntry costEntry = aSurface->GetCostEntry();
-    MOZ_ASSERT(costEntry.GetCost() <= mAvailableCost,
-               "Cost too large and the caller didn't catch it");
+    Cost cost = aSurface->GetCostEntry().GetCost();
+    if (cost > mAvailableCost) {
+      // Dynamic providers (such as AnimationSurfaceProvider) may grow after
+      // initial insertion; clamp to mAvailableCost to preserve cache invariants.
+      cost = mAvailableCost;
+    }
+    CostEntry costEntry(aSurface, cost);
+    aSurface->SetTrackedCost(cost);
 
     if (aSurface->IsLocked()) {
       mLockedCost += costEntry.GetCost();
       MOZ_ASSERT(mLockedCost <= mMaxCost, "Locked more than we can hold?");
     } else {
       if (NS_WARN_IF(!mCosts.InsertElementSorted(costEntry, fallible))) {
+        aSurface->SetTrackedCost(0);
         mTrackingFailureCount++;
         return false;
       }
@@ -939,6 +953,7 @@ class SurfaceCacheImpl final : public nsIMemoryReporter {
       if (NS_WARN_IF(NS_FAILED(rv))) {
         DebugOnly<bool> foundInCosts = mCosts.RemoveElementSorted(costEntry);
         MOZ_ASSERT(foundInCosts, "Lost track of costs for this surface");
+        aSurface->SetTrackedCost(0);
         mTrackingFailureCount++;
         return false;
       }
@@ -950,7 +965,7 @@ class SurfaceCacheImpl final : public nsIMemoryReporter {
 
   void StopTracking(NotNull<CachedSurface*> aSurface, bool aIsTracked,
                     const StaticMutexAutoLock& aAutoLock) {
-    CostEntry costEntry = aSurface->GetCostEntry();
+    CostEntry costEntry = aSurface->GetTrackedCostEntry();
 
     if (aSurface->IsLocked()) {
       MOZ_ASSERT(mLockedCost >= costEntry.GetCost(), "Costs don't balance");
@@ -973,8 +988,40 @@ class SurfaceCacheImpl final : public nsIMemoryReporter {
     }
 
     mAvailableCost += costEntry.GetCost();
+    aSurface->SetTrackedCost(0);
     MOZ_ASSERT(mAvailableCost <= mMaxCost,
                "More available cost than we started with");
+  }
+
+  void UpdateCost(const ImageKey aImageKey, const SurfaceKey& aSurfaceKey,
+                  const StaticMutexAutoLock& aAutoLock) {
+    RefPtr<ImageSurfaceCache> cache = GetImageCache(aImageKey);
+    if (!cache) {
+      return;
+    }
+
+    RefPtr<CachedSurface> surface =
+        cache->Lookup(aSurfaceKey, /* aForAccess = */ false);
+    if (!surface || surface->IsPlaceholder()) {
+      return;
+    }
+
+    Cost newCost = surface->GetCostEntry().GetCost();
+    if (newCost == surface->GetTrackedCost()) {
+      return;
+    }
+
+    StopTracking(WrapNotNull(surface), /* aIsTracked */ true, aAutoLock);
+
+    // Evict largest unlocked surfaces to accommodate the updated cost.
+    while (newCost > mAvailableCost && !mCosts.IsEmpty()) {
+      Remove(mCosts.LastElement().Surface(), /* aStopTracking */ true,
+             aAutoLock);
+    }
+
+    if (MOZ_UNLIKELY(!StartTracking(WrapNotNull(surface), aAutoLock))) {
+      Remove(WrapNotNull(surface), /* aStopTracking */ false, aAutoLock);
+    }
   }
 
   LookupResult Lookup(const ImageKey aImageKey, const SurfaceKey& aSurfaceKey,
@@ -1840,6 +1887,19 @@ void SurfaceCache::DiscardAll() {
     StaticMutexAutoLock lock(sInstanceMutex);
     if (sInstance) {
       sInstance->DiscardAll(lock);
+      sInstance->TakeDiscard(discard, lock);
+    }
+  }
+}
+
+/* static */
+void SurfaceCache::UpdateCost(const ImageKey aImageKey,
+                              const SurfaceKey& aSurfaceKey) {
+  nsTArray<RefPtr<CachedSurface>> discard;
+  {
+    StaticMutexAutoLock lock(sInstanceMutex);
+    if (sInstance) {
+      sInstance->UpdateCost(aImageKey, aSurfaceKey, lock);
       sInstance->TakeDiscard(discard, lock);
     }
   }

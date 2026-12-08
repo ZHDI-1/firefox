@@ -1350,7 +1350,11 @@ class JemallocHeapReporter final : public nsIMemoryReporter {
 "from the application's resident set.");
 
     {
-      size_t decommitted = stats.mapped - stats.allocated - stats.waste - stats.pages_dirty - stats.pages_fresh - stats.bookkeeping - stats.bin_unused;
+      size_t accounted = stats.allocated + stats.waste + stats.pages_dirty +
+                         stats.pages_fresh + stats.pages_madvised +
+                         stats.bookkeeping + stats.bin_unused;
+      size_t decommitted =
+          stats.mapped > accounted ? stats.mapped - accounted : 0;
       MOZ_COLLECT_REPORT(
         "heap/decommitted/unmapped", KIND_OTHER, UNITS_BYTES, decommitted,
   "Amount of memory currently mapped but not committed, "

@@ -894,6 +894,7 @@ class GCRuntime {
   [[nodiscard]] IncrementalResult gcCycle(bool nonincrementalByAPI,
                                           const JS::SliceBudget& budgetArg,
                                           JS::GCReason reason);
+  void ThawColdZonesBeforeGC();
   bool shouldRepeatForDeadZone(JS::GCReason reason);
 
   void incrementalSlice(JS::SliceBudget& budget, JS::GCReason reason,

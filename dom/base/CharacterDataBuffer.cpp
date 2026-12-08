@@ -13,6 +13,7 @@
 #include <algorithm>
 
 #include "CharacterDataBufferImpl.h"
+#include "js/GCAPI.h"
 #include "mozilla/CheckedInt.h"
 #include "mozilla/LSX.h"
 #include "mozilla/MemoryReporting.h"
@@ -79,8 +80,16 @@ CharacterDataBuffer::~CharacterDataBuffer() {
 
 void CharacterDataBuffer::ReleaseBuffer() {
   if (mState.mIs2b) {
+    if (m2b && !m2b->IsReadonly() &&
+        size_t(mState.mLength) * sizeof(char16_t) >= 32 * 1024) {
+      JS::NotifyColdBufferReleased(m2b->Data(),
+                                   size_t(mState.mLength) * sizeof(char16_t));
+    }
     NS_RELEASE(m2b);
   } else if (mState.mLength && m1b && mState.mInHeap) {
+    if (mState.mLength >= 32 * 1024) {
+      JS::NotifyColdBufferReleased(const_cast<char*>(m1b), mState.mLength);
+    }
     free(const_cast<char*>(m1b));
   }
 
@@ -103,6 +112,10 @@ CharacterDataBuffer& CharacterDataBuffer::operator=(
       m2b = aOther.m2b;
       NS_ADDREF(m2b);
     } else {
+      if (aOther.mState.mLength >= 32 * 1024) {
+        JS::NotifyColdBufferTouched(const_cast<char*>(aOther.m1b),
+                                    aOther.mState.mLength);
+      }
       m1b = static_cast<char*>(malloc(aOther.mState.mLength));
       if (m1b) {
         memcpy(const_cast<char*>(m1b), aOther.m1b, aOther.mState.mLength);

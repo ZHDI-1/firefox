@@ -1043,6 +1043,13 @@ void nsComputedDOMStyle::UpdateCurrentStyleSources(
     return;
   }
 
+  if (PresShell* ps = document->GetPresShell()) {
+    if (MOZ_UNLIKELY(ps->IsFrameTreeHibernated())) {
+      ps->RestoreHibernatedFrameTree();
+      Flush(*document, FlushType::Frames);
+    }
+  }
+
   DebugOnly<bool> didFlush = false;
   if (NeedsToFlushStyle(aPropId)) {
     didFlush = true;

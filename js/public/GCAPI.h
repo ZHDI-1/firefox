@@ -1065,11 +1065,21 @@ extern JS_PUBLIC_API bool IsGenerationalGCEnabled(JSRuntime* rt);
 using ColdBufferVisitor = void (*)(void* data, size_t byteLength,
                                    void* closure);
 using ColdBufferLifecycleCallback = void (*)(void* data, size_t byteLength);
+using ColdPageFaultHandler = bool (*)(void* faultAddr);
+using ColdZoneThawCallback = void (*)(uint64_t zoneKey);
+using ColdZoneFrozenQueryCallback = bool (*)(uint64_t zoneKey);
 
 extern JS_PUBLIC_API void SetColdBufferReleaseCallback(
     ColdBufferLifecycleCallback cb);
 extern JS_PUBLIC_API void SetColdBufferTouchCallback(
     ColdBufferLifecycleCallback cb);
+extern JS_PUBLIC_API void SetColdPageFaultHandler(ColdPageFaultHandler cb);
+extern JS_PUBLIC_API bool EnsureColdPageFaultHandlerOnCurrentThread(
+    JSContext* cx);
+extern JS_PUBLIC_API void SetColdZoneThawCallback(ColdZoneThawCallback cb);
+extern JS_PUBLIC_API void SetColdZoneFrozenQueryCallback(
+    ColdZoneFrozenQueryCallback cb);
+extern JS_PUBLIC_API bool IsColdZoneFrozen(JS::Zone* zone);
 extern JS_PUBLIC_API void NotifyColdBufferReleased(void* data,
                                                    size_t byteLength);
 extern JS_PUBLIC_API void NotifyColdBufferTouched(void* data,
@@ -1079,6 +1089,12 @@ extern JS_PUBLIC_API void ForEachColdArrayBuffer(JSContext* cx,
                                                  size_t minBytes,
                                                  ColdBufferVisitor visitor,
                                                  void* closure);
+extern JS_PUBLIC_API size_t DeduplicateZoneStrings(JSContext* cx,
+                                                   JS::Zone* zone,
+                                                   size_t minLength = 24);
+extern JS_PUBLIC_API void ForEachColdZoneChunk(JSContext* cx, JS::Zone* zone,
+                                               ColdBufferVisitor visitor,
+                                               void* closure);
 
 /**
  * Pass a subclass of this "abstract" class to callees to require that they

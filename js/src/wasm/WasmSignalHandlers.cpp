@@ -16,9 +16,11 @@
 
 #include "wasm/WasmSignalHandlers.h"
 
+#include "mozilla/Atomics.h"
 #include "mozilla/Casting.h"
 #include "mozilla/ThreadLocal.h"
 
+#include "js/GCAPI.h"
 #include "threading/Thread.h"
 #include "vm/JitActivation.h"  // js::jit::JitActivation
 #include "vm/Realm.h"
@@ -39,6 +41,30 @@
 
 using namespace js;
 using namespace js::wasm;
+
+static mozilla::Atomic<JS::ColdPageFaultHandler, mozilla::Relaxed>
+    sColdPageFaultHandler(nullptr);
+
+static MOZ_ALWAYS_INLINE bool TryHandleColdPageFault(void* faultAddr) {
+  if (auto cb = sColdPageFaultHandler.load()) {
+    if (faultAddr && cb(faultAddr)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+JS_PUBLIC_API void JS::SetColdPageFaultHandler(JS::ColdPageFaultHandler cb) {
+  sColdPageFaultHandler = cb;
+}
+
+JS_PUBLIC_API bool JS::EnsureColdPageFaultHandlerOnCurrentThread(
+    JSContext* cx) {
+  if (!cx) {
+    return false;
+  }
+  return js::wasm::EnsureFullSignalHandlers(cx);
+}
 
 #if !defined(JS_CODEGEN_NONE)
 
@@ -608,6 +634,9 @@ static LONG WINAPI WasmTrapHandler(LPEXCEPTION_POINTERS exception) {
   uint8_t* faultAddr = nullptr;
   if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
     faultAddr = (uint8_t*)record->ExceptionInformation[1];
+    if (TryHandleColdPageFault(faultAddr)) {
+      return EXCEPTION_CONTINUE_EXECUTION;
+    }
   }
 
   JSContext* cx = TlsContext.get();  // Cold signal handling code
@@ -647,6 +676,16 @@ struct ExceptionRequest {
 };
 
 static bool HandleMachException(const ExceptionRequest& request) {
+  // Firefox ULTRA (Wave F, Point 6): Intercept EXC_BAD_ACCESS on PROT_NONE
+  // cold-compressed pages and transparently LZ4-decompress in place before
+  // touching thread registers or forwarding to Wasm trap handling.
+  if (request.body.exception == EXC_BAD_ACCESS) {
+    void* faultAddr = reinterpret_cast<void*>(request.body.code[1]);
+    if (TryHandleColdPageFault(faultAddr)) {
+      return true;
+    }
+  }
+
   // Get the port of the JSContext's thread from the message.
   mach_port_t cxThread = request.body.thread.name;
 
@@ -800,6 +839,9 @@ static void WasmTrapHandler(int signum, siginfo_t* info, void* context) {
     uint8_t* faultAddr = nullptr;
     if (signum == SIGSEGV || signum == SIGBUS) {
       faultAddr = (uint8_t*)info->si_addr;
+      if (TryHandleColdPageFault(faultAddr)) {
+        return;
+      }
     }
     JSContext* cx = TlsContext.get();  // Cold signal handling code
     if (HandleTrap((CONTEXT*)context, faultAddr, cx)) {

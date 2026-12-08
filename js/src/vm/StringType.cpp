@@ -21,8 +21,10 @@
 #include "builtin/Boolean.h"
 #include "builtin/Number.h"
 #include "gc/AllocKind.h"
+#include "gc/GCInternals.h"
 #include "gc/MaybeRooted.h"
 #include "gc/Nursery.h"
+#include "gc/PublicIterators.h"
 #include "js/CharacterEncoding.h"
 #include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
 #include "js/Printer.h"               // js::GenericPrinter
@@ -37,6 +39,7 @@
 #include "vm/StaticStrings.h"
 #include "vm/ToSource.h"  // js::ValueToSource
 
+#include "gc/GC-inl.h"
 #include "gc/Marking-inl.h"
 #include "vm/GeckoProfiler-inl.h"
 #include "vm/StringType-inl.h"
@@ -3267,4 +3270,356 @@ template JSString* js::ToStringSlow<NoGC>(JSContext* cx, const Value& arg);
 
 JS_PUBLIC_API JSString* js::ToStringSlow(JSContext* cx, HandleValue v) {
   return ToStringSlow<CanGC>(cx, v);
+}
+
+// Firefox ULTRA (Wave F, Point 5): Tenured JSLinearString deduplication.
+// Scans tenured strings >= minLength chars in a Zone and collapses identical
+// copies onto a single immutable refcounted mozilla::StringBuffer.
+namespace {
+
+struct DedupStringKey {
+  const void* chars;
+  uint32_t length;
+  bool isLatin1;
+  mozilla::HashNumber hash;
+
+  struct Lookup {
+    const void* chars;
+    uint32_t length;
+    bool isLatin1;
+    mozilla::HashNumber hash;
+  };
+
+  static mozilla::HashNumber hashKey(const Lookup& l) { return l.hash; }
+  static bool match(const DedupStringKey& k, const Lookup& l) {
+    if (k.hash != l.hash || k.length != l.length || k.isLatin1 != l.isLatin1) {
+      return false;
+    }
+    size_t bytes =
+        size_t(k.length) * (k.isLatin1 ? sizeof(JS::Latin1Char) : sizeof(char16_t));
+    return memcmp(k.chars, l.chars, bytes) == 0;
+  }
+};
+
+struct DedupStringHasher {
+  using Lookup = DedupStringKey::Lookup;
+  static mozilla::HashNumber hash(const Lookup& l) {
+    return DedupStringKey::hashKey(l);
+  }
+  static bool match(const DedupStringKey& k, const Lookup& l) {
+    return DedupStringKey::match(k, l);
+  }
+};
+
+}  // namespace
+
+JS_PUBLIC_API size_t JS::DeduplicateZoneStrings(JSContext* cx, JS::Zone* zone,
+                                                size_t minLength) {
+  if (!cx || !zone || zone->isAtomsZone() || zone->isSystemZone()) {
+    return 0;
+  }
+  JSRuntime* rt = cx->runtime();
+  if (rt->gc.isIncrementalGCInProgress()) {
+    return 0;
+  }
+
+  rt->gc.evictNursery(JS::GCReason::API);
+  rt->gc.waitBackgroundSweepEnd();
+
+  size_t bytesSaved = 0;
+
+  constexpr size_t kMaxRopeDedupLen = 256;
+  constexpr size_t kMaxCanonicalRopes = 512;
+
+  auto extractLatin1 = [&](JSString* root, uint8_t* out,
+                           const JS::AutoAssertNoGC& noGc) -> bool {
+    if (!root || !root->hasLatin1Chars() || root->length() < minLength ||
+        root->length() > kMaxRopeDedupLen) {
+      return false;
+    }
+    JSString* stack[32];
+    size_t sp = 0;
+    size_t written = 0;
+    stack[sp++] = root;
+    while (sp > 0) {
+      JSString* cur = stack[--sp];
+      if (cur->isRope()) {
+        JSRope* r = &cur->asRope();
+        if (r->isBeingFlattened() || sp + 2 > std::size(stack)) {
+          return false;
+        }
+        stack[sp++] = r->rightChild();
+        stack[sp++] = r->leftChild();
+      } else {
+        JSLinearString* lin = &cur->asLinear();
+        if (!lin->hasLatin1Chars()) {
+          return false;
+        }
+        size_t n = lin->length();
+        if (written + n > kMaxRopeDedupLen) {
+          return false;
+        }
+        memcpy(out + written, lin->latin1Chars(noGc), n);
+        written += n;
+      }
+    }
+    return written == root->length();
+  };
+
+  struct RopeKey {
+    uint8_t bytes[kMaxRopeDedupLen];
+    uint32_t length;
+    mozilla::HashNumber hash;
+  };
+  struct RopeLookup {
+    const uint8_t* bytes;
+    uint32_t length;
+    mozilla::HashNumber hash;
+  };
+  struct RopeHasher {
+    using Lookup = RopeLookup;
+    static mozilla::HashNumber hash(const Lookup& l) { return l.hash; }
+    static bool match(const RopeKey& k, const Lookup& l) {
+      return k.hash == l.hash && k.length == l.length &&
+             memcmp(k.bytes, l.bytes, k.length) == 0;
+    }
+  };
+  struct RopeEntry {
+    JSString* sample;
+    uint32_t count;
+    bool queued;
+  };
+
+  Rooted<GCVector<JSString*>> toFlatten(cx, GCVector<JSString*>(cx));
+
+  {
+    js::gc::AutoAssertEmptyNursery empty(cx);
+
+    // Cap table size so deduplication stays bounded in time & temporary RAM.
+    constexpr size_t kMaxUniqueEntries = 16384;
+    constexpr size_t kMaxStringLen = 65536;
+
+    HashMap<DedupStringKey, JSLinearString*, DedupStringHasher,
+            SystemAllocPolicy>
+        table;
+    if (!table.reserve(256)) {
+      return 0;
+    }
+
+    JS::AutoAssertNoGC nogc(cx);
+    auto getChars = [&](JSLinearString* ls) -> const void* {
+      return ls->hasLatin1Chars()
+                 ? static_cast<const void*>(ls->nonInlineLatin1Chars(nogc))
+                 : static_cast<const void*>(ls->nonInlineTwoByteChars(nogc));
+    };
+
+  for (auto iter = zone->cellIterUnsafe<JSString>(gc::AllocKind::STRING, empty);
+       !iter.done(); iter.next()) {
+    JSString* s = iter.get();
+    if (!s->isLinear() || s->isInline() || s->isDependent() ||
+        s->isExternal() || s->isAtom() || s->isExtensible() ||
+        s->isDependedOn()) {
+      continue;
+    }
+    auto* str = &s->asLinear();
+    if (!str->ownsMallocedChars() && !str->hasStringBuffer()) {
+      continue;
+    }
+    uint32_t len = str->length();
+    if (len < minLength || len > kMaxStringLen) {
+      continue;
+    }
+
+    const bool isLatin1 = str->hasLatin1Chars();
+    const size_t charSize =
+        isLatin1 ? sizeof(JS::Latin1Char) : sizeof(char16_t);
+    const size_t byteLen = size_t(len) * charSize;
+    const void* rawChars = getChars(str);
+    if (!rawChars) {
+      continue;
+    }
+
+    mozilla::HashNumber h = mozilla::HashBytes(rawChars, byteLen);
+    DedupStringKey::Lookup lookup{rawChars, len, isLatin1, h};
+
+    auto ptr = table.lookupForAdd(lookup);
+    if (!ptr) {
+      if (table.count() < kMaxUniqueEntries) {
+        (void)table.add(ptr, DedupStringKey{rawChars, len, isLatin1, h}, str);
+      }
+      continue;
+    }
+
+    JSLinearString* canon = ptr->value();
+    if (canon == str) {
+      continue;
+    }
+
+    // Ensure the canonical string is backed by a refcounted StringBuffer.
+    if (!canon->hasStringBuffer()) {
+      RefPtr<mozilla::StringBuffer> sb = mozilla::StringBuffer::Alloc(
+          (size_t(len) + 1) * charSize, mozilla::Some(js::StringBufferArena));
+      if (!sb) {
+        break;
+      }
+      memcpy(sb->Data(), getChars(canon), byteLen);
+      if (isLatin1) {
+        static_cast<JS::Latin1Char*>(sb->Data())[len] = '\0';
+      } else {
+        static_cast<char16_t*>(sb->Data())[len] = '\0';
+      }
+      canon->adoptSharedStringBuffer(sb);
+      // Update lookup key's chars pointer so it remains valid after canon freed
+      // its old malloc buffer.
+      const_cast<DedupStringKey&>(ptr->key()).chars = getChars(canon);
+    }
+
+    mozilla::StringBuffer* sharedBuf = canon->stringBuffer();
+    if (str->hasStringBuffer() && str->stringBuffer() == sharedBuf) {
+      continue;
+    }
+
+    str->adoptSharedStringBuffer(sharedBuf);
+    bytesSaved += byteLen;
+  }
+
+  // Phase 2: Canonicalize duplicate tenured Latin1 JSRope child subtrees
+  // (e.g. repeated template fragments / string.repeat(N)) by pointing
+  // duplicate rope children to a single flattened canonical JSLinearString in
+  // the same Zone so the immediately following shrinking GC collects all
+  // duplicate rope cells.
+  {
+    HashMap<RopeKey, RopeEntry, RopeHasher, SystemAllocPolicy> ropeCounts;
+    if (ropeCounts.reserve(256)) {
+      uint8_t buf[kMaxRopeDedupLen];
+      auto visitChild = [&](JSString* child) {
+        if (!child || !child->isRope() || child->zone() != zone) {
+          return;
+        }
+        if (!extractLatin1(child, buf, nogc)) {
+          return;
+        }
+        uint32_t len = child->length();
+        mozilla::HashNumber h = mozilla::HashBytes(buf, len);
+        RopeLookup lookup{buf, len, h};
+        auto p = ropeCounts.lookupForAdd(lookup);
+        if (!p) {
+          if (ropeCounts.count() < 4096) {
+            RopeKey k;
+            memcpy(k.bytes, buf, len);
+            k.length = len;
+            k.hash = h;
+            (void)ropeCounts.add(p, k, RopeEntry{child, 1, false});
+          }
+        } else {
+          ++p->value().count;
+          if (!p->value().queued && p->value().count == 2 &&
+              toFlatten.length() < kMaxCanonicalRopes) {
+            p->value().queued = true;
+            (void)toFlatten.append(p->value().sample);
+          }
+        }
+      };
+
+      for (auto iter =
+               zone->cellIterUnsafe<JSString>(gc::AllocKind::STRING, empty);
+           !iter.done(); iter.next()) {
+        JSString* s = iter.get();
+        if (!s->isRope() || s->asRope().isBeingFlattened()) {
+          continue;
+        }
+        visitChild(s->asRope().leftChild());
+        visitChild(s->asRope().rightChild());
+      }
+    }
+  }
+  }  // end AutoAssertEmptyNursery / AutoAssertNoGC scope before ensureLinear(cx)
+
+  if (!toFlatten.empty()) {
+    // Flatten canonical representatives outside cellIterUnsafe (GC allowed;
+    // toFlatten is rooted).
+    Rooted<GCVector<JSLinearString*>> flatCanons(cx,
+                                                 GCVector<JSLinearString*>(cx));
+    for (size_t i = 0; i < toFlatten.length(); ++i) {
+      JSString* s = toFlatten[i];
+      if (!s || s->zone() != zone) {
+        continue;
+      }
+      if (JSLinearString* lin = s->ensureLinear(cx)) {
+        if (lin->hasLatin1Chars() && lin->zone() == zone &&
+            lin->length() >= minLength && lin->length() <= kMaxRopeDedupLen) {
+          (void)flatCanons.append(lin);
+        }
+      } else {
+        cx->clearPendingException();
+      }
+    }
+
+    if (!flatCanons.empty() && !rt->gc.isIncrementalGCInProgress()) {
+      rt->gc.evictNursery(JS::GCReason::API);
+      gc::AutoAssertEmptyNursery empty2(cx);
+      JS::AutoAssertNoGC nogc2(cx);
+
+      HashMap<RopeKey, JSLinearString*, RopeHasher, SystemAllocPolicy>
+          canonMap;
+      if (canonMap.reserve(flatCanons.length())) {
+        for (size_t i = 0; i < flatCanons.length(); ++i) {
+          JSLinearString* lin = flatCanons[i];
+          if (!lin || !lin->isTenured() || lin->zone() != zone ||
+              !lin->hasLatin1Chars()) {
+            continue;
+          }
+          uint32_t len = lin->length();
+          if (len < minLength || len > kMaxRopeDedupLen) {
+            continue;
+          }
+          const uint8_t* chars = lin->latin1Chars(nogc2);
+          mozilla::HashNumber h = mozilla::HashBytes(chars, len);
+          RopeLookup lookup{chars, len, h};
+          auto p = canonMap.lookupForAdd(lookup);
+          if (!p) {
+            RopeKey k;
+            memcpy(k.bytes, chars, len);
+            k.length = len;
+            k.hash = h;
+            (void)canonMap.add(p, k, lin);
+          }
+        }
+
+        uint8_t buf[kMaxRopeDedupLen];
+        auto tryReplace = [&](JSRope* rope, bool isRight) {
+          JSString* child = isRight ? rope->rightChild() : rope->leftChild();
+          if (!child || !child->isRope() || child->zone() != zone) {
+            return;
+          }
+          if (!extractLatin1(child, buf, nogc2)) {
+            return;
+          }
+          uint32_t len = child->length();
+          mozilla::HashNumber h = mozilla::HashBytes(buf, len);
+          if (auto p = canonMap.lookup(RopeLookup{buf, len, h})) {
+            JSLinearString* canon = p->value();
+            if (canon != child && canon->length() == len &&
+                canon->hasLatin1Chars() == child->hasLatin1Chars()) {
+              rope->replaceChildForDedup(isRight, canon);
+              bytesSaved += sizeof(JSRope);
+            }
+          }
+        };
+
+        for (auto iter =
+                 zone->cellIterUnsafe<JSString>(gc::AllocKind::STRING, empty2);
+             !iter.done(); iter.next()) {
+          JSString* s = iter.get();
+          if (!s->isRope() || s->asRope().isBeingFlattened()) {
+            continue;
+          }
+          tryReplace(&s->asRope(), /* isRight = */ false);
+          tryReplace(&s->asRope(), /* isRight = */ true);
+        }
+      }
+    }
+  }
+
+  return bytesSaved;
 }

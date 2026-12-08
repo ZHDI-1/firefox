@@ -839,9 +839,17 @@ inline void JSLinearString::finalize(JS::GCContext* gcx) {
     size_t size = allocSize();
     if (hasStringBuffer()) {
       mozilla::StringBuffer* buffer = stringBuffer();
+      if (size >= 32 * 1024 && !buffer->IsReadonly()) {
+        JS::NotifyColdBufferReleased(const_cast<void*>(nonInlineCharsRaw()),
+                                     size);
+      }
       buffer->Release();
       gcx->removeCellMemory(this, size, js::MemoryUse::StringContents);
     } else {
+      if (size >= 32 * 1024) {
+        JS::NotifyColdBufferReleased(const_cast<void*>(nonInlineCharsRaw()),
+                                     size);
+      }
       gcx->free_(this, nonInlineCharsRaw(), size,
                  js::MemoryUse::StringContents);
     }

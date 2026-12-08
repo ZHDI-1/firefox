@@ -2607,7 +2607,16 @@ void Compartment::destroy(JS::GCContext* gcx) {
   gc->stats().sweptCompartment();
 }
 
+// Firefox ULTRA (Wave F, Point 6): Whole-zone cold chunk thaw/query callbacks.
+static mozilla::Atomic<JS::ColdZoneThawCallback, mozilla::Relaxed>
+    sColdZoneThawCallback(nullptr);
+static mozilla::Atomic<JS::ColdZoneFrozenQueryCallback, mozilla::Relaxed>
+    sColdZoneFrozenQueryCallback(nullptr);
+
 void Zone::destroy(JS::GCContext* gcx) {
+  if (auto cb = sColdZoneThawCallback.load()) {
+    cb(uint64_t(uintptr_t(this)));
+  }
   MOZ_ASSERT(compartments().empty());
   GCRuntime* gc = gcx->gcRuntime();
   gc->callDestroyZoneCallback(gcx, this);
@@ -3423,7 +3432,11 @@ void GCRuntime::beginMarkPhase(AutoGCSession& session) {
 
   {
     BufferAllocator::MaybeLock lock;
+    auto coldThawCb = sColdZoneThawCallback.load();
     for (GCZonesIter zone(this); !zone.done(); zone.next()) {
+      if (coldThawCb) {
+        coldThawCb(uint64_t(uintptr_t(zone.get())));
+      }
       MOZ_ASSERT(zone->cellsToAssertNotGray().empty());
 #ifdef JS_GC_CONCURRENT_MARKING
       MOZ_ASSERT(zone->objectsToShrinkSlots().empty());
@@ -5146,6 +5159,11 @@ MOZ_NEVER_INLINE GCRuntime::IncrementalResult GCRuntime::gcCycle(
   // Background finalization and decommit are finished by definition before we
   // can start a new major GC.  Background allocation may still be running, but
   // that's OK because chunk pools are protected by the GC lock.
+  // Firefox ULTRA (Wave F, Point 6): Eagerly thaw any cold-frozen chunks of
+  // zones scheduled for collection on the main thread before parallel/helper
+  // GC threads inspect them.
+  ThawColdZonesBeforeGC();
+
   bool firstSlice = !isIncrementalGCInProgress();
   if (firstSlice) {
     assertBackgroundSweepingFinished();
@@ -6266,6 +6284,145 @@ void GCRuntime::setPerformanceHint(PerformanceHint hint) {
   } else {
     MOZ_ASSERT(inPageLoadCount);
     inPageLoadCount--;
+  }
+}
+
+// Firefox ULTRA (Wave F, Point 6): Whole-zone cold chunk enumeration and eager
+// thawing before GC touches a zone.
+JS_PUBLIC_API void JS::SetColdZoneThawCallback(JS::ColdZoneThawCallback cb) {
+  sColdZoneThawCallback = cb;
+}
+
+JS_PUBLIC_API void JS::SetColdZoneFrozenQueryCallback(
+    JS::ColdZoneFrozenQueryCallback cb) {
+  sColdZoneFrozenQueryCallback = cb;
+}
+
+JS_PUBLIC_API bool JS::IsColdZoneFrozen(JS::Zone* zone) {
+  if (!zone) {
+    return false;
+  }
+  if (auto cb = sColdZoneFrozenQueryCallback.load()) {
+    return cb(uint64_t(uintptr_t(zone)));
+  }
+  return false;
+}
+
+void GCRuntime::ThawColdZonesBeforeGC() {
+  auto cb = sColdZoneThawCallback.load();
+  if (!cb) {
+    return;
+  }
+  for (ZonesIter zone(this, SkipAtoms); !zone.done(); zone.next()) {
+    if (zone->isGCScheduled() || zone->wasGCStarted() || zone->isCollecting() ||
+        fullGCRequested) {
+      cb(uint64_t(uintptr_t(zone.get())));
+    }
+  }
+}
+
+JS_PUBLIC_API void JS::ForEachColdZoneChunk(JSContext* cx, JS::Zone* zone,
+                                            JS::ColdBufferVisitor visitor,
+                                            void* closure) {
+  if (!cx || !zone || !visitor || zone->isAtomsZone() || zone->isSystemZone()) {
+    return;
+  }
+  // Only freeze whole chunks for single-realm quiescent zones so we never
+  // freeze chunks shared with another active tab/realm.
+  size_t realmCount = 0;
+  for (RealmsInZoneIter r(zone); !r.done(); r.next()) {
+    ++realmCount;
+  }
+  if (realmCount != 1) {
+    return;
+  }
+  JSRuntime* rt = cx->runtime();
+  if (rt->gc.isIncrementalGCInProgress()) {
+    return;
+  }
+
+  rt->gc.evictNursery(JS::GCReason::API);
+  rt->gc.waitBackgroundSweepEnd();
+
+  // 1. Freeze committed BufferAllocator tenured chunk payload slices.
+  zone->bufferAllocator.forEachColdChunkPayload(visitor, closure);
+
+  // 2. Collect unique ArenaChunks exclusively owned by this zone, then visit
+  // committed OS page runs inside [offsetof(ArenaChunk, arenas), ChunkSize).
+  Vector<gc::ArenaChunk*, 16, SystemAllocPolicy> chunks;
+  for (auto kind : gc::AllAllocKinds()) {
+    for (gc::ArenaIter arena(zone, kind); !arena.done(); arena.next()) {
+      gc::ArenaChunk* chunk = arena->chunk();
+      if (!chunk || chunk->info.zone != zone) {
+        continue;
+      }
+      bool seen = false;
+      for (gc::ArenaChunk* existing : chunks) {
+        if (existing == chunk) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) {
+        if (!chunks.append(chunk)) {
+          break;
+        }
+      }
+    }
+  }
+
+  const size_t pageSize = gc::PageSize;
+  constexpr size_t kMaxBlockSize = 64 * 1024;
+  for (gc::ArenaChunk* chunk : chunks) {
+    uintptr_t chunkBase = chunk->address();
+    uintptr_t firstArenaAddr = chunkBase + gc::ArenaChunk::firstArenaOffset();
+    uintptr_t runStart = 0;
+    size_t runLen = 0;
+
+    auto flushRun = [&]() {
+      if (runStart && runLen >= 32 * 1024) {
+        visitor(reinterpret_cast<void*>(runStart), runLen, closure);
+      }
+      runStart = 0;
+      runLen = 0;
+    };
+
+    for (size_t pageIdx = 0; pageIdx < gc::PagesPerChunk; ++pageIdx) {
+      uintptr_t pageAddr = firstArenaAddr + pageIdx * pageSize;
+      if (pageAddr + pageSize > chunkBase + gc::ChunkSize) {
+        break;
+      }
+      if (chunk->decommittedPages[pageIdx]) {
+        flushRun();
+        continue;
+      }
+      // Verify at least one arena in this OS page is allocated (not free).
+      size_t firstA = gc::ArenaChunk::pageToArenaIndex(pageIdx);
+      bool hasAllocated = false;
+      for (size_t a = 0; a < gc::ArenasPerPage; ++a) {
+        size_t idx = firstA + a;
+        if (idx < gc::ArenasPerChunk && !chunk->freeCommittedArenas[idx]) {
+          hasAllocated = true;
+          break;
+        }
+      }
+      if (!hasAllocated) {
+        flushRun();
+        continue;
+      }
+      if (!runStart) {
+        runStart = pageAddr;
+        runLen = pageSize;
+      } else if (runStart + runLen == pageAddr &&
+                 runLen + pageSize <= kMaxBlockSize) {
+        runLen += pageSize;
+      } else {
+        flushRun();
+        runStart = pageAddr;
+        runLen = pageSize;
+      }
+    }
+    flushRun();
   }
 }
 

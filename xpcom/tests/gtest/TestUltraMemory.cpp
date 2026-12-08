@@ -11,6 +11,7 @@
 #include "gtest/gtest.h"
 #include "js/CompactCage.h"
 #include "mozilla/ColdMemoryCompressor.h"
+#include "mozilla/CycleCollectedJSContext.h"
 #include "mozilla/MemoryBudgetBroker.h"
 
 #if !defined(XP_WIN)
@@ -154,4 +155,74 @@ TEST(UltraMemory, CompactCageRoundTrip) {
   EXPECT_EQ(first.Get(cage), &buffer[0]);
   EXPECT_EQ(last.Get(cage), &buffer[1023]);
   EXPECT_EQ(sizeof(first), 4u);
+}
+
+TEST(UltraMemory, ColdMemoryCompressorChunkedAndPageFault) {
+  constexpr size_t kSize = 256 * 1024;
+  constexpr uint64_t kOwner = 0x554C5452AAAAull;
+#if !defined(XP_WIN)
+  void* raw = mmap(nullptr, kSize, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON, -1, 0);
+  ASSERT_NE(raw, MAP_FAILED);
+  uint8_t* buf = static_cast<uint8_t*>(raw);
+#else
+  std::vector<uint8_t> storage(kSize);
+  uint8_t* buf = storage.data();
+#endif
+
+  std::vector<uint8_t> expected(kSize);
+  for (size_t i = 0; i < kSize; ++i) {
+    uint8_t v = static_cast<uint8_t>(((i >> 8) * 13) ^ (i & 31));
+    buf[i] = v;
+    expected[i] = v;
+  }
+
+  // Test 64 KiB chunked compression (4 blocks).
+  size_t blocks = ColdMemoryCompressor::CompressRangeChunked(
+      kOwner, buf, kSize, 64 * 1024, /* aProtectNone = */ false);
+  EXPECT_EQ(blocks, 4u);
+
+  // Thaw single middle range (blocks 1 & 2) and verify byte-exactness.
+  ColdMemoryCompressor::ThawRange(buf + 64 * 1024, 64 * 1024);
+  EXPECT_EQ(std::memcmp(buf + 64 * 1024, expected.data() + 64 * 1024, 64 * 1024),
+            0);
+
+  // Thaw remaining blocks for owner.
+  size_t rem = ColdMemoryCompressor::ThawForOwner(kOwner);
+  EXPECT_EQ(rem, 3u);
+  EXPECT_EQ(std::memcmp(buf, expected.data(), kSize), 0);
+
+  // Test real hardware PROT_NONE on-demand page-fault decompression if current
+  // JSContext thread fault handler is available.
+  JSContext* cx = mozilla::CycleCollectedJSContext::Get()
+                      ? mozilla::CycleCollectedJSContext::Get()->Context()
+                      : nullptr;
+  if (cx && ColdMemoryCompressor::EnsureFaultHandlerForThread(cx)) {
+    size_t faultBlocks = ColdMemoryCompressor::CompressRangeChunked(
+        kOwner, buf, kSize, 64 * 1024, /* aProtectNone = */ true);
+    ASSERT_EQ(faultBlocks, 4u);
+
+    auto before = ColdMemoryCompressor::GetStats();
+    // Directly read from the 2nd 64 KiB block WITHOUT calling ThawRange —
+    // must fault (EXC_BAD_ACCESS / SIGSEGV / VEH), transparently decompress
+    // ONLY that 64 KiB block, and resume with exact bytes!
+    volatile uint8_t* vbuf = buf;
+    uint8_t probed = vbuf[64 * 1024 + 123];
+    EXPECT_EQ(probed, expected[64 * 1024 + 123]);
+    EXPECT_EQ(
+        std::memcmp(buf + 64 * 1024, expected.data() + 64 * 1024, 64 * 1024),
+        0);
+
+    auto after = ColdMemoryCompressor::GetStats();
+    EXPECT_GE(after.mFaultDecompressCount, before.mFaultDecompressCount + 1);
+
+    // Remaining 3 blocks should still be compressed until touched or thawed!
+    size_t rest = ColdMemoryCompressor::ThawForOwner(kOwner);
+    EXPECT_EQ(rest, 3u);
+    EXPECT_EQ(std::memcmp(buf, expected.data(), kSize), 0);
+  }
+
+#if !defined(XP_WIN)
+  munmap(raw, kSize);
+#endif
 }

@@ -43,6 +43,7 @@
 #include "mozilla/ToString.h"
 #include "mozilla/dom/AutoPrintEventDispatcher.h"
 #include "mozilla/dom/BrowserBridgeChild.h"
+#include "mozilla/dom/CharacterData.h"
 #include "mozilla/dom/DataTransfer.h"
 #include "mozilla/dom/Element.h"
 #include "mozilla/dom/Event.h"
@@ -3189,9 +3190,30 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
   if (aLevel == 0) {
     ColdMemoryCompressor::ThawForOwner(ownerId);
     if (inner) {
-      constexpr uint64_t kBFCacheColdOwnerTag = (uint64_t(1) << 62);
-      ColdMemoryCompressor::ThawForOwner(kBFCacheColdOwnerTag |
-                                         inner->WindowID());
+      ColdMemoryCompressor::ThawForOwner(
+          ColdMemoryCompressor::kBFCacheOwnerTag | inner->WindowID());
+    }
+    if (presShell) {
+      presShell->RestoreHibernatedFrameTree();
+    }
+    if (doc) {
+      doc->EnumerateSubDocuments([](Document& aSubdoc) {
+        if (PresShell* subPS = aSubdoc.GetPresShell()) {
+          subPS->RestoreHibernatedFrameTree();
+        }
+        if (nsGlobalWindowInner* subWin =
+                nsGlobalWindowInner::Cast(aSubdoc.GetInnerWindow())) {
+          ColdMemoryCompressor::ThawForOwner(
+              ColdMemoryCompressor::kBFCacheOwnerTag | subWin->WindowID());
+          AutoJSAPI jsapi;
+          if (jsapi.Init(subWin)) {
+            if (JS::Zone* subZone = js::GetContextZone(jsapi.cx())) {
+              ColdMemoryCompressor::ThawZoneChunks(subZone);
+            }
+          }
+        }
+        return CallState::Continue;
+      });
     }
 #ifdef MOZ_PHC
     if (StaticPrefs::memory_phc_enabled()) {
@@ -3201,6 +3223,9 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
     if (inner) {
       AutoJSAPI jsapi;
       if (jsapi.Init(inner)) {
+        if (JS::Zone* zone = js::GetContextZone(jsapi.cx())) {
+          ColdMemoryCompressor::ThawZoneChunks(zone);
+        }
         JS_SetGCParameter(jsapi.cx(), JSGC_MAX_NURSERY_BYTES,
                           32 * 1024 * 1024);
       }
@@ -3270,10 +3295,30 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
       inner->Suspend(/* aIncludeSubWindows = */ true);
       mHibernationSuspended = true;
     }
-    forEachDoc([](Document* aDoc) { aDoc->DiscardTrackedImages(); });
+    forEachDoc([](Document* aDoc) {
+      aDoc->DiscardTrackedImages();
+      // Firefox ULTRA (Wave F, Point 4): Tear down background layout frame
+      // trees and descendant Servo ElementData while preserving scroll state.
+      if (PresShell* subPS = aDoc->GetPresShell()) {
+        subPS->HibernateFrameTree();
+      }
+    });
     if (gfxFontCache* fontCache = gfxFontCache::GetCache()) {
       fontCache->FlushShapedWordCaches();
     }
+    // Firefox ULTRA (Wave F, Point 5): Deduplicate tenured JSLinearStrings
+    // (>= 24 chars) across hibernated windows before compacting GC.
+    forEachDoc([](Document* aDoc) {
+      if (nsGlobalWindowInner* win =
+              nsGlobalWindowInner::Cast(aDoc->GetInnerWindow())) {
+        AutoJSAPI jsapi;
+        if (jsapi.Init(win)) {
+          if (JS::Zone* zone = js::GetContextZone(jsapi.cx())) {
+            JS::DeduplicateZoneStrings(jsapi.cx(), zone, 24);
+          }
+        }
+      }
+    });
     const bool allHidden = !HasAnyVisibleBrowserChildInProcess();
     if (allHidden) {
 #ifdef MOZ_PHC
@@ -3311,9 +3356,10 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
     mHibernationLevel = 2;
   }
 
-  // L3: Cold-Pack (LZ4-compress large cold ArrayBuffers & Wasm linear memory
-  // >= 32 KiB across both top-level window AND all in-process subdocuments,
-  // immediately dropping physical pages back to OS).
+  // L3: Cold-Pack (LZ4-compress large cold ArrayBuffers, TypedArrays, Wasm
+  // linear memory, long strings >= 32 KiB, large DOM text buffers, AND
+  // quiescent single-realm JS Zone ArenaChunks/BufferChunks in 64 KiB
+  // PROT_NONE blocks with transparent on-demand page-fault decompression).
   if (aLevel >= 3 && mHibernationLevel < 3) {
     auto compressWindow = [&](nsGlobalWindowInner* aWin) {
       if (!aWin) {
@@ -3325,6 +3371,9 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
         JS::Realm* realm = JS::GetCurrentRealmOrNull(cx);
         ColdMemoryCompressor::CompressRealmBuffers(cx, realm, ownerId,
                                                    32 * 1024);
+        if (JS::Zone* zone = js::GetContextZone(cx)) {
+          ColdMemoryCompressor::CompressZoneChunks(cx, zone);
+        }
       }
     };
     compressWindow(inner);
@@ -3333,6 +3382,20 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
               nsGlobalWindowInner::Cast(aDoc->GetInnerWindow())) {
         if (subWin != inner) {
           compressWindow(subWin);
+        }
+      }
+      // Compress large DOM CharacterData (nsTextNode) buffers >= 32 KiB.
+      if (Element* root = aDoc->GetRootElement()) {
+        for (nsIContent* node = root->GetFirstChild(); node;
+             node = node->GetNextNode(root)) {
+          if (dom::CharacterData* cd = dom::CharacterData::FromNode(node)) {
+            const auto& buf = cd->DataBuffer();
+            if (!buf.Is2b() && buf.GetLength() >= 32 * 1024) {
+              ColdMemoryCompressor::CompressRange(
+                  ownerId, const_cast<char*>(buf.Get1b()), buf.GetLength(),
+                  /* aProtectNone = */ true);
+            }
+          }
         }
       }
     });

@@ -741,6 +741,8 @@ PresShell::PresShell(Document* aDocument)
       mPendingDidDoReflow(false),
       mHasSeenAnchorPos(false),
       mHasShownFullscreenWarningForCurrentEscapeKeyLongPress(false),
+      mFrameTreeHibernated(false),
+      mPendingRestoreHibernatedScroll(false),
       mEscapeKeyDownCountForFullscreenKeyboardLockWarning(0) {
   MOZ_LOG(gLog, LogLevel::Debug, ("PresShell::PresShell this=%p", this));
   MOZ_ASSERT(aDocument);
@@ -1046,6 +1048,10 @@ void PresShell::Destroy() {
   if (mHaveShutDown) {
     return;
   }
+
+  mFrameTreeHibernated = false;
+  mPendingRestoreHibernatedScroll = false;
+  mHibernationHistoryState = nullptr;
 
   NS_ASSERTION(!nsContentUtils::IsSafeToRunScript(),
                "destroy called on presshell while scripts not blocked");
@@ -4579,6 +4585,13 @@ static inline void AssertFrameTreeIsSane(const PresShell& aPresShell) {
 
 void PresShell::DoFlushPendingNotifications(mozilla::ChangesToFlush aFlush) {
   MOZ_RELEASE_ASSERT(!mForbiddenToFlush, "This is bad!");
+
+  if (MOZ_UNLIKELY(mFrameTreeHibernated)) {
+    if (!mIsActive && aFlush.mFlushType != FlushType::Layout) {
+      return;
+    }
+    RestoreHibernatedFrameTree();
+  }
 
   // Tag any FrameArena / DisplayListArena slab allocations during this flush
   // with this PresShell's affinity group.
@@ -10654,6 +10667,76 @@ void PresShell::Freeze(bool aIncludeSubDocuments) {
     mDocument->DiscardTrackedImages();
   }
   ShedTransientState(/* aClearTextRuns = */ true);
+  HibernateFrameTree();
+}
+
+void PresShell::HibernateFrameTree() {
+  if (!mDidInitialize || mIsDestroying || mHaveShutDown ||
+      mFrameTreeHibernated || mIsActive || !mDocument || !mPresContext ||
+      mPresContext->IsChrome() || mDocument->IsBeingUsedAsImage() ||
+      mDocument->IsResourceDoc() || mIsReflowing || mIsPainting ||
+      mChangeNestCount != 0 || mForbiddenToFlush) {
+    return;
+  }
+
+  // Do not tear down the root frame tree of documents embedding live child
+  // iframes (nsSubDocumentFrame::Destroy would schedule HideViewer on their
+  // frameloaders). Each leaf subdocument hibernates its own frame tree instead.
+  if (dom::BrowsingContext* bc = mDocument->GetBrowsingContext()) {
+    if (!bc->Children().IsEmpty()) {
+      return;
+    }
+  }
+
+  if (ScrollContainerFrame* sf = GetRootScrollContainerFrame()) {
+    mHibernatedRootScrollPos = sf->GetScrollPosition();
+  } else {
+    mHibernatedRootScrollPos = nsPoint(0, 0);
+  }
+  (void)CaptureHistoryState(getter_AddRefs(mHibernationHistoryState));
+
+  ShedTransientState(/* aClearTextRuns = */ true);
+
+  if (Element* root = mDocument->GetRootElement()) {
+    if (root->HasServoData() && root->GetPrimaryFrame()) {
+      nsAutoScriptBlocker scriptBlocker;
+      ++mChangeNestCount;
+      FrameConstructor()->DestroyFramesFor(root);
+      RestyleManager::ClearServoDataFromSubtree(
+          root, RestyleManager::IncludeRoot::No);
+      --mChangeNestCount;
+      mNeedStyleFlush = false;
+      mNeedLayoutFlush = false;
+      mFrameTreeHibernated = true;
+    }
+  }
+
+  // Immediately decommit now-empty FrameArena / DisplayListArena slabs.
+  FrameArena::Purge(/* aAll = */ true);
+  DisplayListArena::Purge(/* aAll = */ true);
+}
+
+void PresShell::RestoreHibernatedFrameTree() {
+  if (!mFrameTreeHibernated) {
+    return;
+  }
+  mFrameTreeHibernated = false;
+
+  if (mIsDestroying || mHaveShutDown || !mDidInitialize || !mDocument ||
+      !mPresContext) {
+    mHibernationHistoryState = nullptr;
+    return;
+  }
+
+  if (Element* root = mDocument->GetRootElement()) {
+    if (root->HasServoData()) {
+      mPresContext->RestyleManager()->PostRestyleEvent(
+          root, RestyleHint::RestyleSubtree(), nsChangeHint_ReconstructFrame);
+    } else {
+      PostRecreateFramesFor(root);
+    }
+    mPendingRestoreHibernatedScroll = true;
+  }
 }
 
 void PresShell::ShedTransientState(bool aClearTextRuns) {
@@ -10748,6 +10831,7 @@ void PresShell::Thaw(bool aIncludeSubDocuments) {
 
   // We're now unfrozen
   mFrozen = false;
+  RestoreHibernatedFrameTree();
   UpdateImageLockingState();
 
   UnsuppressPainting();
@@ -10804,6 +10888,16 @@ void PresShell::DidDoReflow(bool aInterruptible) {
       MakeScopeExit([&] { mPendingDidDoReflow = false; });
 
   mHiddenContentInForcedLayout.Clear();
+
+  if (MOZ_UNLIKELY(mPendingRestoreHibernatedScroll)) {
+    mPendingRestoreHibernatedScroll = false;
+    if (ScrollContainerFrame* sf = GetRootScrollContainerFrame()) {
+      if (mHibernatedRootScrollPos != nsPoint(0, 0)) {
+        sf->ScrollTo(mHibernatedRootScrollPos, ScrollMode::Instant);
+      }
+    }
+    mHibernationHistoryState = nullptr;
+  }
 
   HandlePostedReflowCallbacks(aInterruptible);
 
@@ -12185,6 +12279,9 @@ void PresShell::SetIsActive(bool aIsActive) {
   const bool activityChanged = mIsActive != aIsActive;
 
   mIsActive = aIsActive;
+  if (aIsActive && mFrameTreeHibernated) {
+    RestoreHibernatedFrameTree();
+  }
 
   nsPresContext* presContext = GetPresContext();
   if (presContext &&

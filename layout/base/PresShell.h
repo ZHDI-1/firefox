@@ -874,6 +874,16 @@ class PresShell final : public nsStubDocumentObserver,
   void ShedTransientState(bool aClearTextRuns);
 
   /**
+   * Firefox ULTRA (Wave F, Point 4): Destroy the entire nsIFrame subtree and
+   * descendant Servo ElementData for hibernated background/BFCache documents,
+   * preserving scroll offsets and transparently rebuilding on wake or style/
+   * layout flush.
+   */
+  void HibernateFrameTree();
+  void RestoreHibernatedFrameTree();
+  bool IsFrameTreeHibernated() const { return mFrameTreeHibernated; }
+
+  /**
    * Restarts refresh drivers in this presentation and in the
    * presentations of subdocuments, then do a full invalidate of the content
    * area.
@@ -1524,7 +1534,14 @@ class PresShell final : public nsStubDocumentObserver,
    */
   bool NeedFlush(FlushType aType, bool aFlushAnimations) const {
     MOZ_ASSERT(aType >= FlushType::Style);
-    return mNeedStyleFlush ||
+    if (MOZ_UNLIKELY(mFrameTreeHibernated && !mIsActive)) {
+      // Only synchronous JS/DOM layout queries (FlushType::Layout) should
+      // force a hibernated background document to rebuild its frame tree;
+      // background RefreshDriver ticks (Style / InterruptibleLayout) must
+      // keep the frame tree torn down until the tab wakes.
+      return aType == FlushType::Layout;
+    }
+    return mFrameTreeHibernated || mNeedStyleFlush ||
            (mNeedThrottledAnimationFlush && aFlushAnimations) ||
            (mNeedLayoutFlush && aType >= FlushType::InterruptibleLayout);
   }
@@ -3532,6 +3549,10 @@ class PresShell final : public nsStubDocumentObserver,
   // Whether we have already shown a warning about how to exit fullscreen for
   // the current Escape key down long-press.
   bool mHasShownFullscreenWarningForCurrentEscapeKeyLongPress : 1;
+  bool mFrameTreeHibernated : 1;
+  bool mPendingRestoreHibernatedScroll : 1;
+  nsPoint mHibernatedRootScrollPos;
+  nsCOMPtr<nsILayoutHistoryState> mHibernationHistoryState;
 
   // The last TimeStamp when the keyup event did not exit fullscreen because it
   // was consumed.

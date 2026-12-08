@@ -488,6 +488,11 @@ class BufferAllocator : public SlimLinkedListElement<BufferAllocator> {
   void sweepForMajorCollection(bool shouldDecommit);
   void finishMajorCollection(const AutoLock& lock);
   void clearMarkStateAfterBarrierVerification();
+
+  // Firefox ULTRA (Wave F, Point 6): Enumerate committed live payload slices
+  // of tenured BufferChunks for L3 cold-page freezing with PROT_NONE + on-demand
+  // page-fault decompression.
+  void forEachColdChunkPayload(JS::ColdBufferVisitor visitor, void* closure);
   void clearChunkMarkBits(BufferChunk* chunk);
   void clearMarkBitsInStolenChunks();
 

@@ -679,10 +679,23 @@ static bool CollectRuntimeStatsHelper(JSContext* cx, RuntimeStats* rtStats,
                   DecommittedPagesChunkCallback, session);
   }
 
-  // Take the per-compartment measurements.
+  // Take the per-compartment measurements. Skip cold-frozen L3 zones so
+  // inspecting about:memory does not page-fault-decompress their PROT_NONE
+  // chunks back into physical RAM.
   StatsClosure closure(rtStats, opv, anonymize);
-  IterateHeapUnbarriered(cx, &closure, StatsZoneCallback, StatsRealmCallback,
-                         StatsArenaCallback, statsCellCallback, session);
+  if (Zone* zone = rt->gc.maybeSharedAtomsZone()) {
+    IterateHeapUnbarrieredForZone(cx, zone, &closure, StatsZoneCallback,
+                                  StatsRealmCallback, StatsArenaCallback,
+                                  statsCellCallback, session);
+  }
+  for (ZonesIter zone(rt, WithAtoms); !zone.done(); zone.next()) {
+    if (JS::IsColdZoneFrozen(zone)) {
+      continue;
+    }
+    IterateHeapUnbarrieredForZone(cx, zone, &closure, StatsZoneCallback,
+                                  StatsRealmCallback, StatsArenaCallback,
+                                  statsCellCallback, session);
+  }
 
   // Take the "explicit/js/runtime/" measurements.
   rt->addSizeOfIncludingThis(rtStats->mallocSizeOf_, &rtStats->runtime);

@@ -1834,6 +1834,70 @@ bool BufferAllocator::isPointerWithinBuffer(void* ptr) {
   return false;
 }
 
+void BufferAllocator::forEachColdChunkPayload(JS::ColdBufferVisitor visitor,
+                                              void* closure) {
+  checkMainThread();
+  if (!visitor) {
+    return;
+  }
+
+  maybeMergeSweptData();
+  if (!mixedChunksToSweep.ref().isEmpty() ||
+      !tenuredChunksToSweep.ref().isEmpty()) {
+    return;
+  }
+
+  // Visit committed 64 KiB-aligned payload slices inside each tenured chunk
+  // that actually contain live allocations (skipping free/decommitted slices).
+  constexpr size_t kSliceSize = 64 * 1024;
+  auto visitChunk = [&](BufferChunk* chunk) {
+    if (!chunk || chunk->hasNurseryOwnedAllocs) {
+      return;
+    }
+    uintptr_t base = uintptr_t(chunk);
+    size_t startOff =
+        (FirstMediumAllocOffset + kSliceSize - 1) & ~(kSliceSize - 1);
+    for (size_t off = startOff; off + kSliceSize <= ChunkSize;
+         off += kSliceSize) {
+      bool hasLive = false;
+      // Check small regions in this 64 KiB slice.
+      size_t firstRegion = off / SmallRegionSize;
+      size_t endRegion = (off + kSliceSize) / SmallRegionSize;
+      for (size_t r = firstRegion; r < endRegion; ++r) {
+        if (chunk->smallRegionBitmap.ref().getBit(r)) {
+          hasLive = true;
+          break;
+        }
+      }
+      if (!hasLive) {
+        // Check if any medium allocation overlaps this slice.
+        for (auto iter = chunk->allocIter(); !iter.done(); iter.next()) {
+          size_t aOff = iter.getOffset();
+          size_t aEnd = aOff + chunk->allocBytes(iter.get());
+          if (aOff < off + kSliceSize && aEnd > off) {
+            hasLive = true;
+            break;
+          }
+          if (aOff >= off + kSliceSize) {
+            break;
+          }
+        }
+      }
+      if (hasLive) {
+        visitor(reinterpret_cast<void*>(base + off), kSliceSize, closure);
+      }
+    }
+  };
+
+  for (auto* chunk : currentTenuredChunks.ref()) {
+    visitChunk(chunk);
+  }
+  for (auto chunk = availableChunks.ref().chunkIter(); !chunk.done();
+       chunk.next()) {
+    visitChunk(chunk);
+  }
+}
+
 bool BufferChunk::isPointerWithinAllocation(void* ptr) const {
   uintptr_t offset = uintptr_t(ptr) - uintptr_t(this);
   if (offset >= ChunkSize || offset < FirstMediumAllocOffset) {

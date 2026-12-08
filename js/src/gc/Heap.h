@@ -480,6 +480,10 @@ class ArenaChunk : public ArenaChunkBase {
     return offset >= offsetof(ArenaChunk, arenas) && offset < ChunkSize;
   }
 
+  static constexpr size_t firstArenaOffset() {
+    return offsetof(ArenaChunk, arenas);
+  }
+
   static size_t arenaIndex(const Arena* arena) {
     uintptr_t addr = arena->address();
     MOZ_ASSERT(!ArenaChunk::fromAddress(addr)->isNurseryChunk());

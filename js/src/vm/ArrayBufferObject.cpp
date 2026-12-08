@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "vm/ArrayBufferObject-inl.h"
+#include "vm/StringType-inl.h"
 #if !defined(XP_WIN) && !defined(__wasi__)
 #  include <sys/mman.h>
 #endif
@@ -2000,6 +2001,36 @@ JS_PUBLIC_API void JS::ForEachColdArrayBuffer(JSContext* cx, JS::Realm* realm,
           if (!ptr || len < minBytes) {
             continue;
           }
+          if (!ranges.append(BufferRange{ptr, len})) {
+            return;
+          }
+        }
+      }
+      // Firefox ULTRA (Wave F, Point 5): Also collect unique large tenured
+      // JSLinearString character buffers >= minBytes for L3 cold compression.
+      JS::AutoAssertNoGC nogc(cx);
+      for (auto iter =
+               zone->cellIterUnsafe<JSString>(gc::AllocKind::STRING, empty);
+           !iter.done(); iter.next()) {
+        JSString* s = iter.get();
+        if (!s->isLinear() || s->isInline() || s->isDependent() ||
+            s->isExternal() || s->isAtom() || s->isDependedOn()) {
+          continue;
+        }
+        auto* str = &s->asLinear();
+        if (!str->ownsMallocedChars() && !str->hasStringBuffer()) {
+          continue;
+        }
+        if (str->hasStringBuffer() && str->stringBuffer()->IsReadonly()) {
+          continue;
+        }
+        size_t len = str->allocSize();
+        void* ptr = str->hasLatin1Chars()
+                        ? static_cast<void*>(const_cast<JS::Latin1Char*>(
+                              str->nonInlineLatin1Chars(nogc)))
+                        : static_cast<void*>(const_cast<char16_t*>(
+                              str->nonInlineTwoByteChars(nogc)));
+        if (ptr && len >= minBytes) {
           if (!ranges.append(BufferRange{ptr, len})) {
             return;
           }

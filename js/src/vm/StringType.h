@@ -909,6 +909,23 @@ class JSRope : public JSString {
     return d.s.u3.right;
   }
 
+  // Firefox ULTRA (Wave F, Point 5): Repoint a tenured JSRope child to an
+  // identical tenured flat JSLinearString in the same Zone during idle
+  // deduplication so duplicate rope subtrees become collectible.
+  void replaceChildForDedup(bool aRight, JSString* aCanon) {
+    MOZ_ASSERT(isRope());
+    MOZ_ASSERT(!isBeingFlattened());
+    MOZ_ASSERT(aCanon && aCanon->isLinear());
+    [[maybe_unused]] JSString* prev = aRight ? d.s.u3.right : d.s.u2.left;
+    MOZ_ASSERT(prev && prev->length() == aCanon->length());
+    MOZ_ASSERT(prev->hasLatin1Chars() == aCanon->hasLatin1Chars());
+    if (aRight) {
+      d.s.u3.right = aCanon;
+    } else {
+      d.s.u2.left = aCanon;
+    }
+  }
+
   JSString* getLeftChildForTracing() const {
     // The flags are checked by MarkingTracerT::eagerlyMarkChildren.
     return getFieldForTracing(&d.s.u2.left);
@@ -1112,6 +1129,34 @@ class JSLinearString : public JSString {
     MOZ_ASSERT(hasStringBuffer());
     auto* chars = nonInlineCharsRaw();
     return mozilla::StringBuffer::FromData(const_cast<void*>(chars));
+  }
+
+  // Firefox ULTRA (Wave F, Point 5): Replace this tenured linear string's
+  // backing chars with a shared immutable mozilla::StringBuffer during
+  // string deduplication. Caller must guarantee !isDependedOn(), !isAtom(),
+  // !isExtensible(), !isExternal(), !isInline(), !isDependent().
+  void adoptSharedStringBuffer(mozilla::StringBuffer* aBuf) {
+    MOZ_ASSERT(isTenured());
+    MOZ_ASSERT(!isInline() && !isDependent() && !isExternal() &&
+               !isExtensible() && !isAtom() && !isDependedOn());
+    MOZ_ASSERT(ownsMallocedChars() || hasStringBuffer());
+    MOZ_ASSERT(aBuf);
+    if (hasStringBuffer() && stringBuffer() == aBuf) {
+      return;
+    }
+    aBuf->AddRef();
+    if (hasStringBuffer()) {
+      stringBuffer()->Release();
+    } else {
+      js_free(const_cast<void*>(nonInlineCharsRaw()));
+    }
+    if (hasLatin1Chars()) {
+      d.s.u2.nonInlineCharsLatin1 =
+          static_cast<const JS::Latin1Char*>(aBuf->Data());
+    } else {
+      d.s.u2.nonInlineCharsTwoByte = static_cast<const char16_t*>(aBuf->Data());
+    }
+    setFlagBit(StringFlags::HAS_STRING_BUFFER_BIT);
   }
 
   /*

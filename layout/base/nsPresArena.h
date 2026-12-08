@@ -21,6 +21,21 @@ struct nsArenaSizes;
 namespace mozilla {
 class SizeOfState;
 enum class PresArenaKind { Frames, DisplayList };
+
+// Firefox ULTRA (Idea 6): RAII document/PresShell slab-group affinity scope so
+// frames from different documents sharing a content process avoid interleaving
+// into the same 16 KiB slabs.
+class MOZ_RAII AutoPresArenaAffinity {
+ public:
+  explicit AutoPresArenaAffinity(uint32_t aTag);
+  ~AutoPresArenaAffinity();
+
+  static uint32_t CurrentTag() { return sCurrentTag; }
+
+ private:
+  uint32_t mPrevTag;
+  static uint32_t sCurrentTag;
+};
 }  // namespace mozilla
 
 namespace mozilla::detail {

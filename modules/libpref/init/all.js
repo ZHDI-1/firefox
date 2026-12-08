@@ -972,8 +972,8 @@ pref("javascript.options.mem.gc_large_heap_incremental_limit", 110);
 // JSGC_URGENT_THRESHOLD_MB
 pref("javascript.options.mem.gc_urgent_threshold_mb", 16);
 
-// JSGC_MIN_EMPTY_CHUNK_COUNT
-pref("javascript.options.mem.gc_min_empty_chunk_count", 1);
+// JSGC_MIN_EMPTY_CHUNK_COUNT (Firefox ULTRA: do not hoard empty 1 MiB chunks per process)
+pref("javascript.options.mem.gc_min_empty_chunk_count", 0);
 
 // JSGC_HELPER_THREAD_RATIO
 pref("javascript.options.mem.gc_helper_thread_ratio", 50);

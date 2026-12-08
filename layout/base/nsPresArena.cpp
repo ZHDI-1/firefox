@@ -108,6 +108,19 @@ static void ClearBit(Span<uint64_t> aBits, size_t aIndex) {
   aBits[aIndex / 64] &= ~(uint64_t(1) << (aIndex % 64));
 }
 
+namespace mozilla {
+
+uint32_t AutoPresArenaAffinity::sCurrentTag = 0;
+
+AutoPresArenaAffinity::AutoPresArenaAffinity(uint32_t aTag)
+    : mPrevTag(sCurrentTag) {
+  sCurrentTag = aTag ? aTag : 1u;
+}
+
+AutoPresArenaAffinity::~AutoPresArenaAffinity() { sCurrentTag = mPrevTag; }
+
+}  // namespace mozilla
+
 namespace mozilla::detail {
 
 struct PresArenaSlabMetadata {
@@ -133,6 +146,7 @@ struct PresArenaSlabMetadata {
   // bit set in mFreeBits.
   uint32_t mBumped = 0;
   uint32_t mEmptyEpoch = 0;
+  uint32_t mAffinityTag = 0;
   bool mDecommitted = false;
   // Allocated in the same buffer as the slab.
   uint64_t mFreeBits[0];
@@ -315,16 +329,39 @@ void nsPresArena<ObjectId, ObjectIdCount>::InitHeap(TypeHeap& aHeap,
 template <typename ObjectId, size_t ObjectIdCount>
 auto nsPresArena<ObjectId, ObjectIdCount>::FindSlabWithSpace(TypeHeap& aHeap)
     -> SlabMetadata* {
-  size_t index =
+  const uint32_t desiredTag = AutoPresArenaAffinity::CurrentTag();
+  size_t firstIndex =
       FindFirstSetBit(aHeap.mSlabsWithSpace, aHeap.mFirstSlabWithSpace);
-  if (index != kNoBit) {
-    aHeap.mFirstSlabWithSpace = index;
-    return aHeap.mSlabs[index];
+  if (firstIndex != kNoBit) {
+    aHeap.mFirstSlabWithSpace = firstIndex;
+    if (desiredTag == 0) {
+      return aHeap.mSlabs[firstIndex];
+    }
+
+    // Prefer a slab already belonging to this document's affinity group or an
+    // empty slab (which adopts this group) to avoid cross-document pinning.
+    size_t scanIdx = firstIndex;
+    for (uint32_t probes = 0; probes < 8 && scanIdx != kNoBit; ++probes) {
+      SlabMetadata* candidate = aHeap.mSlabs[scanIdx];
+      if (candidate->mAffinityTag == desiredTag || candidate->mLive == 0 ||
+          candidate->mAffinityTag == 0) {
+        candidate->mAffinityTag = desiredTag;
+        return candidate;
+      }
+      scanIdx = FindFirstSetBit(aHeap.mSlabsWithSpace, scanIdx + 1);
+    }
+
+    // Fall back to the first slab with space once the heap already has enough
+    // slabs so we never cause excessive slab proliferation.
+    if (aHeap.mSlabs.Length() >= 64) {
+      return aHeap.mSlabs[firstIndex];
+    }
   }
 
-  index = aHeap.mSlabs.Length();
+  size_t index = aHeap.mSlabs.Length();
   SlabMetadata* slab = SlabMetadata::Create(AllocatePages(aHeap.mSlabSize),
                                             index, aHeap.mSlotsPerSlab);
+  slab->mAffinityTag = desiredTag;
   std::fill_n(&Superblock::For(slab->mBase)->PageOwner(slab->mBase),
               aHeap.mSlabSize / kPageMapGranularity, slab);
   aHeap.mSlabs.AppendElement(slab);
@@ -332,7 +369,9 @@ auto nsPresArena<ObjectId, ObjectIdCount>::FindSlabWithSpace(TypeHeap& aHeap)
     aHeap.mSlabsWithSpace.AppendElement(0);
   }
   SetBit(aHeap.mSlabsWithSpace, index);
-  aHeap.mFirstSlabWithSpace = index;
+  if (firstIndex == kNoBit) {
+    aHeap.mFirstSlabWithSpace = index;
+  }
   return slab;
 }
 
@@ -489,6 +528,7 @@ bool nsPresArena<ObjectId, ObjectIdCount>::Purge(bool aAll) {
         MOZ_MAKE_MEM_NOACCESS(slab->mBase, heap.mSlabSize);
         slab->mDecommitted = true;
         slab->mBumped = 0;
+        slab->mAffinityTag = 0;
         slab->ClearFreeBits();
         mEmptyCommittedSlabs--;
       }

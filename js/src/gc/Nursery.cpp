@@ -2449,10 +2449,12 @@ static inline bool ClampDouble(double* value, double min, double max) {
 }
 
 size_t js::Nursery::targetSize(JS::GCOptions options, JS::GCReason reason) {
-  // Shrink the nursery as much as possible if purging was requested or in low
-  // memory situations.
+  // Shrink the nursery as much as possible if purging was requested, on
+  // background/inactive/pressure GCs, or in low memory situations.
   if (options == JS::GCOptions::Shrink || gc::IsOOMReason(reason) ||
-      gc->systemHasLowMemory()) {
+      reason == JS::GCReason::PAGE_HIDE ||
+      reason == JS::GCReason::USER_INACTIVE ||
+      reason == JS::GCReason::MEM_PRESSURE || gc->systemHasLowMemory()) {
     clearRecentGrowthData();
     return 0;
   }

@@ -97,6 +97,7 @@
 #include "mozilla/dom/AncestorIterator.h"
 #include "mozilla/dom/AnimationTimelinesController.h"
 #include "mozilla/dom/BrowserBridgeChild.h"
+#include "nsPresArena.h"
 #include "mozilla/dom/BrowserChild.h"
 #include "mozilla/dom/BrowsingContext.h"
 #include "mozilla/dom/CanonicalBrowsingContext.h"
@@ -4578,6 +4579,11 @@ static inline void AssertFrameTreeIsSane(const PresShell& aPresShell) {
 
 void PresShell::DoFlushPendingNotifications(mozilla::ChangesToFlush aFlush) {
   MOZ_RELEASE_ASSERT(!mForbiddenToFlush, "This is bad!");
+
+  // Tag any FrameArena / DisplayListArena slab allocations during this flush
+  // with this PresShell's affinity group.
+  AutoPresArenaAffinity arenaAffinity(
+      static_cast<uint32_t>((uintptr_t(this) >> 4) ^ (uintptr_t(this) >> 20)));
 
   // Per our API contract, hold a strong ref to ourselves until we return.
   RefPtr<PresShell> kungFuDeathGrip = this;
@@ -10687,6 +10693,11 @@ void PresShell::ShedTransientState(bool aClearTextRuns) {
       mPresContext->IsRootContentDocumentInProcess()) {
     DoUpdateApproximateFrameVisibility(/* aRemoveOnly = */ true);
   }
+
+  // Immediately decommit empty FrameArena and DisplayListArena slabs freed by
+  // shedding RDL/TextRuns back to the OS.
+  FrameArena::Purge(/* aAll = */ true);
+  DisplayListArena::Purge(/* aAll = */ true);
 }
 
 void PresShell::FireOrClearDelayedEvents(bool aFireEvents) {

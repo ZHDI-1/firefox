@@ -16,6 +16,7 @@ EXPORTS.mozilla.gfx += [
     "BaseRect.h",
     "BaseSize.h",
     "BezierUtils.h",
+    "BlockTextureCompressor.h",
     "Blur.h",
     "BorrowedContext.h",
     "Coord.h",
@@ -159,6 +160,7 @@ if CONFIG["INTEL_ARCHITECTURE"]:
 
 UNIFIED_SOURCES += [
     "BezierUtils.cpp",
+    "BlockTextureCompressor.cpp",
     "Blur.cpp",
     "BufferEdgePad.cpp",
     "BufferUnrotate.cpp",

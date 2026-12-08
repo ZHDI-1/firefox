@@ -803,6 +803,9 @@ child:
     // Attach parent's lock-free global MemoryBudgetBroker read-only page.
     async AttachMemoryBudgetBroker(ReadOnlySharedMemoryHandle aHandle);
 
+    // Attach parent's sealed read-only SharedROSnapshot baseline image.
+    async AttachSharedROSnapshot(ReadOnlySharedMemoryHandle aHandle);
+
     // nsIPermissionManager messages
     async AddPermission(Permission permission);
     async RemoveAllPermissions();

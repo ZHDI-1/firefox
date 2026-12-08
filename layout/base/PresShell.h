@@ -885,17 +885,19 @@ class PresShell final : public nsStubDocumentObserver,
   void RestoreHibernatedFrameTree();
   bool IsFrameTreeHibernated() const { return mFrameTreeHibernated; }
 
-  // Firefox ULTRA (Wave G, Point 8): Sparse ECS side-table holding cold
-  // FrameProperties and DisplayItemArray outside nsIFrame (saves 16 B per
-  // nsIFrame, guarded by a 1-bit mHasColdData fast-path flag on nsIFrame).
-  struct FrameColdData {
-    FrameProperties mProperties;
-    SmallPointerArray<nsDisplayItem> mDisplayItems;
-  };
-  FrameColdData* GetFrameColdData(const nsIFrame* aFrame) const;
-  FrameColdData& EnsureFrameColdData(const nsIFrame* aFrame);
-  void ReleaseFrameColdDataIfEmpty(const nsIFrame* aFrame);
+  // Firefox ULTRA (Wave G/H, Point 8): Split sparse ECS side-tables outside
+  // nsIFrame — value-stored DisplayItems (zero per-frame heap allocation) and
+  // sparse UniquePtr<FrameProperties> (reclaims ~11 MiB vs combined struct).
+  FrameProperties* GetFrameProperties(const nsIFrame* aFrame) const;
+  FrameProperties& EnsureFrameProperties(const nsIFrame* aFrame);
+  void RemoveFramePropertiesIfEmpty(const nsIFrame* aFrame);
+  SmallPointerArray<nsDisplayItem>* GetFrameDisplayItems(
+      const nsIFrame* aFrame) const;
+  SmallPointerArray<nsDisplayItem>& EnsureFrameDisplayItems(
+      const nsIFrame* aFrame);
+  void RemoveFrameDisplayItemsIfEmpty(const nsIFrame* aFrame);
   void RemoveFrameColdData(const nsIFrame* aFrame);
+  bool HasAnyFrameColdData(const nsIFrame* aFrame) const;
 
   /**
    * Restarts refresh drivers in this presentation and in the
@@ -3567,8 +3569,10 @@ class PresShell final : public nsStubDocumentObserver,
   bool mPendingRestoreHibernatedScroll : 1;
   nsPoint mHibernatedRootScrollPos;
   nsCOMPtr<nsILayoutHistoryState> mHibernationHistoryState;
-  nsTHashMap<nsPtrHashKey<const nsIFrame>, UniquePtr<FrameColdData>>
-      mFrameColdData;
+  nsTHashMap<nsPtrHashKey<const nsIFrame>, UniquePtr<FrameProperties>>
+      mFrameProperties;
+  nsTHashMap<nsPtrHashKey<const nsIFrame>, SmallPointerArray<nsDisplayItem>>
+      mFrameDisplayItems;
 
   // The last TimeStamp when the keyup event did not exit fullscreen because it
   // was consumed.

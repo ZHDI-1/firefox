@@ -1179,25 +1179,17 @@ static nsIFrame::DisplayItemArray sEmptyFrameDisplayItems;
 
 const mozilla::FrameProperties* nsIFrame::GetColdPropertiesSlow() const {
   mozilla::PresShell* ps = PresShell();
-  if (!ps) {
-    return nullptr;
-  }
-  auto* cold = ps->GetFrameColdData(this);
-  return cold ? &cold->mProperties : nullptr;
+  return ps ? ps->GetFrameProperties(this) : nullptr;
 }
 
 mozilla::FrameProperties* nsIFrame::GetColdPropertiesMutableSlow() {
   mozilla::PresShell* ps = PresShell();
-  if (!ps) {
-    return nullptr;
-  }
-  auto* cold = ps->GetFrameColdData(this);
-  return cold ? &cold->mProperties : nullptr;
+  return ps ? ps->GetFrameProperties(this) : nullptr;
 }
 
 mozilla::FrameProperties& nsIFrame::EnsureColdPropertiesSlow() {
   mHasColdData = true;
-  return PresShell()->EnsureFrameColdData(this).mProperties;
+  return PresShell()->EnsureFrameProperties(this);
 }
 
 void nsIFrame::MaybeReleaseColdDataSlow() {
@@ -1209,12 +1201,9 @@ void nsIFrame::MaybeReleaseColdDataSlow() {
     mHasColdData = false;
     return;
   }
-  if (auto* cold = ps->GetFrameColdData(this)) {
-    if (cold->mProperties.IsEmpty() && cold->mDisplayItems.IsEmpty()) {
-      ps->RemoveFrameColdData(this);
-      mHasColdData = false;
-    }
-  } else {
+  ps->RemoveFramePropertiesIfEmpty(this);
+  ps->RemoveFrameDisplayItemsIfEmpty(this);
+  if (!ps->HasAnyFrameColdData(this)) {
     mHasColdData = false;
   }
 }
@@ -1234,11 +1223,8 @@ nsIFrame::DisplayItemArray& nsIFrame::DisplayItems() {
     return sEmptyFrameDisplayItems;
   }
   mozilla::PresShell* ps = PresShell();
-  if (!ps) {
-    return sEmptyFrameDisplayItems;
-  }
-  auto* cold = ps->GetFrameColdData(this);
-  return cold ? cold->mDisplayItems : sEmptyFrameDisplayItems;
+  auto* items = ps ? ps->GetFrameDisplayItems(this) : nullptr;
+  return items ? *items : sEmptyFrameDisplayItems;
 }
 
 const nsIFrame::DisplayItemArray& nsIFrame::DisplayItems() const {
@@ -1246,16 +1232,13 @@ const nsIFrame::DisplayItemArray& nsIFrame::DisplayItems() const {
     return sEmptyFrameDisplayItems;
   }
   mozilla::PresShell* ps = PresShell();
-  if (!ps) {
-    return sEmptyFrameDisplayItems;
-  }
-  auto* cold = ps->GetFrameColdData(this);
-  return cold ? cold->mDisplayItems : sEmptyFrameDisplayItems;
+  auto* items = ps ? ps->GetFrameDisplayItems(this) : nullptr;
+  return items ? *items : sEmptyFrameDisplayItems;
 }
 
 void nsIFrame::AddDisplayItem(nsDisplayItem* aItem) {
   mHasColdData = true;
-  auto& items = PresShell()->EnsureFrameColdData(this).mDisplayItems;
+  auto& items = PresShell()->EnsureFrameDisplayItems(this);
   MOZ_DIAGNOSTIC_ASSERT(!items.Contains(aItem));
   items.AppendElement(aItem);
 #ifdef ACCESSIBILITY
@@ -1270,14 +1253,13 @@ bool nsIFrame::RemoveDisplayItem(nsDisplayItem* aItem) {
     return false;
   }
   mozilla::PresShell* ps = PresShell();
-  auto* cold = ps ? ps->GetFrameColdData(this) : nullptr;
-  if (!cold) {
+  auto* items = ps ? ps->GetFrameDisplayItems(this) : nullptr;
+  if (!items) {
     return false;
   }
-  bool removed = cold->mDisplayItems.RemoveElement(aItem);
-  if (removed && cold->mDisplayItems.IsEmpty() && cold->mProperties.IsEmpty()) {
-    ps->RemoveFrameColdData(this);
-    mHasColdData = false;
+  bool removed = items->RemoveElement(aItem);
+  if (removed && items->IsEmpty()) {
+    MaybeReleaseColdDataSlow();
   }
   return removed;
 }
@@ -1366,8 +1348,8 @@ void nsIFrame::RemoveDisplayItemDataForDeletion() {
 
   if (mHasColdData) {
     if (mozilla::PresShell* ps = PresShell()) {
-      if (auto* cold = ps->GetFrameColdData(this)) {
-        cold->mDisplayItems.Clear();
+      if (auto* items = ps->GetFrameDisplayItems(this)) {
+        items->Clear();
       }
     }
     MaybeReleaseColdDataSlow();

@@ -15,6 +15,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   setInterval: "resource://gre/modules/Timer.sys.mjs",
   clearInterval: "resource://gre/modules/Timer.sys.mjs",
   TabUnloader: "moz-src:///browser/components/tabbrowser/TabUnloader.sys.mjs",
+  UnloadableModuleSandbox: "resource://gre/modules/UnloadableModuleSandbox.sys.mjs",
 });
 
 const PREF_ENABLED = "browser.tabs.hibernation.enabled";
@@ -166,6 +167,20 @@ export var TabHibernationManager = {
       const tabs = win.gBrowser.tabs;
       totalTabs += tabs.length;
 
+      // Firefox ULTRA (Wave H, Point 10): Enable Parent Tab Bar CSS DOM
+      // virtualization once a window has >= 24 tabs so off-screen tab nodes
+      // skip layout/paint work in the Parent process.
+      const tabContainer = win.gBrowser.tabContainer;
+      if (tabContainer) {
+        if (tabs.length >= 24) {
+          if (!tabContainer.hasAttribute("ultra-virtualized")) {
+            tabContainer.setAttribute("ultra-virtualized", "true");
+          }
+        } else if (tabs.length < 20 && tabContainer.hasAttribute("ultra-virtualized")) {
+          tabContainer.removeAttribute("ultra-virtualized");
+        }
+      }
+
       for (const tab of tabs) {
         if (tab.selected) {
           this._lastActiveTime.set(tab, now);
@@ -223,6 +238,8 @@ export var TabHibernationManager = {
 
   _trimParentProcess() {
     try {
+      // Evict idle transient chrome feature sandbox realms before parent trim.
+      lazy.UnloadableModuleSandbox.evictAllIdle(30000);
       // Gently trim Parent process WebRender caches, SurfaceCache, font caches,
       // JS/CC heaps, and jemalloc dirty/freed pages without broadcasting
       // memory-pressure to content tabs.

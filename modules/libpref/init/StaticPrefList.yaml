@@ -7086,11 +7086,12 @@
   value: true
   mirror: always
 
-# Firefox ULTRA adaptive soft cap on live isolated content processes. High-value
-# (authenticated/saved-login/COOP+COEP) sites always remain strictly isolated.
+# Firefox ULTRA adaptive soft cap on live anonymous isolated content processes.
+# High-value (authenticated/saved-login/COOP+COEP) sites always remain strictly
+# isolated regardless of this cap.
 - name: fission.ultra.maxIsolatedProcesses
   type: uint32_t
-  value: 24
+  value: 10
   mirror: always
 
 # If true, do not send blocklisted preference values to the subprocess

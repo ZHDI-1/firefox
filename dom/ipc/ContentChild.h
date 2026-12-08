@@ -342,6 +342,9 @@ class ContentChild final : public PContentChild,
   mozilla::ipc::IPCResult RecvAttachMemoryBudgetBroker(
       mozilla::ipc::ReadOnlySharedMemoryHandle&& aHandle);
 
+  mozilla::ipc::IPCResult RecvAttachSharedROSnapshot(
+      mozilla::ipc::ReadOnlySharedMemoryHandle&& aHandle);
+
   mozilla::ipc::IPCResult RecvForceGlobalReflow(
       const gfxPlatform::GlobalReflowFlags& aFlags);
 

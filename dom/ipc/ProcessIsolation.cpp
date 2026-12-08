@@ -575,8 +575,17 @@ static bool ShouldIsolateSite(nsIPrincipal* aPrincipal,
                  OriginString(aPrincipal).get()));
         return false;
       }
-      const uint32_t maxIsolated =
+      uint32_t maxIsolated =
           StaticPrefs::fission_ultra_maxIsolatedProcesses();
+      // Firefox ULTRA (Wave H, Point 9): Dynamically tighten the anonymous
+      // process cap down to 8 under elevated/high memory pressure while
+      // strictly preserving 100% dedicated isolation for high-value /
+      // authenticated / COOP+COEP sites.
+      if (maxIsolated > 8 &&
+          MemoryBudgetBroker::GetPressureLevel() >=
+              MemoryBudgetBroker::PressureLevel::Elevated) {
+        maxIsolated = 8;
+      }
       if (maxIsolated > 0 &&
           MemoryBudgetBroker::GetLiveContentProcessCount() >= maxIsolated &&
           !IsHighValueSite(aPrincipal)) {

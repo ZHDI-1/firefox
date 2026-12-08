@@ -37,6 +37,7 @@
 #include "mozilla/Casting.h"
 #include "mozilla/ClearOnShutdown.h"
 #include "mozilla/MemoryBudgetBroker.h"
+#include "mozilla/SharedROSnapshot.h"
 #include "mozilla/ClipboardContentAnalysisParent.h"
 #include "mozilla/ClipboardReadRequestParent.h"
 #include "mozilla/ClipboardWriteRequestParent.h"
@@ -2884,6 +2885,9 @@ bool ContentParent::InitInternal(ProcessPriority aInitialPriority) {
   MemoryBudgetBroker::NoteContentProcessStarted();
   if (auto budgetHandle = MemoryBudgetBroker::CloneReadOnlyHandle()) {
     (void)SendAttachMemoryBudgetBroker(std::move(budgetHandle));
+  }
+  if (auto roSnapHandle = SharedROSnapshot::CloneReadOnlyHandle()) {
+    (void)SendAttachSharedROSnapshot(std::move(roSnapHandle));
   }
 
   nsCOMPtr<nsIChromeRegistry> registrySvc = nsChromeRegistry::GetService();

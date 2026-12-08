@@ -144,12 +144,14 @@ EXPORTS.mozilla += [
     "OwningNonNull.h",
     "RLBoxSandboxPool.h",
     "RLBoxUtils.h",
+    "SharedROSnapshot.h",
     "ShutdownPhase.h",
     "SizeOfState.h",
     "StaticLocalPtr.h",
     "StaticMonitor.h",
     "StaticMutex.h",
     "StaticPtr.h",
+    "UnifiedDOMHeap.h",
 ]
 
 SOURCES += [
@@ -212,6 +214,8 @@ UNIFIED_SOURCES += [
     "nsVersionComparatorImpl.cpp",
     "nsWeakReference.cpp",
     "RLBoxSandboxPool.cpp",
+    "SharedROSnapshot.cpp",
+    "UnifiedDOMHeap.cpp",
 ]
 
 SOURCE_HEADERS += [

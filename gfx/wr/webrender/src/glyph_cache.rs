@@ -7,6 +7,7 @@ use glyph_rasterizer::{FontInstance, GlyphFormat, GlyphCacheKey, GlyphRasterizer
 use crate::internal_types::{FrameId, FrameStamp, FastHashMap};
 use crate::resource_cache::ResourceClassCache;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::texture_cache::{EvictionNotice, TextureCache};
 use crate::texture_cache::TextureCacheHandle;
 
@@ -87,6 +88,11 @@ impl GlyphKeyCache {
     }
 }
 
+// Firefox ULTRA (Wave H, Point 10): Cross-window GlyphCache instance counter
+// so multi-window sessions coordinate glyph eviction under a shared global
+// ceiling instead of multiplying glyph residency by N open windows.
+static ACTIVE_GLYPH_CACHES: AtomicUsize = AtomicUsize::new(0);
+
 #[cfg_attr(feature = "capture", derive(Serialize))]
 #[cfg_attr(feature = "replay", derive(Deserialize))]
 pub struct GlyphCache {
@@ -94,12 +100,23 @@ pub struct GlyphCache {
     current_frame: FrameId,
 }
 
+impl Drop for GlyphCache {
+    fn drop(&mut self) {
+        ACTIVE_GLYPH_CACHES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl GlyphCache {
     pub fn new() -> Self {
+        ACTIVE_GLYPH_CACHES.fetch_add(1, Ordering::Relaxed);
         GlyphCache {
             glyph_key_caches: FastHashMap::default(),
             current_frame: Default::default(),
         }
+    }
+
+    pub fn active_window_count() -> usize {
+        ACTIVE_GLYPH_CACHES.load(Ordering::Relaxed).max(1)
     }
 
     pub fn insert_glyph_key_cache_for_font(&mut self, font: &FontInstance) -> &mut GlyphKeyCache {

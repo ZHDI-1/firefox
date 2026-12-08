@@ -282,6 +282,15 @@ tab-split-view-wrapper[dragtarget] {
   /* Needed to avoid clipping the tab-background shadow, which has a 4px blur. */
   overflow-clip-margin: var(--tab-margin-overflow-clip);
 
+  /* Firefox ULTRA (Wave H, Point 10): Parent Tab Bar DOM virtualization for
+     100-500+ tabs — off-screen background tabs skip layout/paint work until
+     scrolled into view. */
+  #tabbrowser-tabs[ultra-virtualized="true"] &:not([selected], [multiselected], [pinned], [visuallyselected]) {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 36px;
+    contain: layout style paint;
+  }
+
   #tabbrowser-tabs[orient="horizontal"] &:not([pinned]) {
     flex: 100 100;
     max-width: var(--tab-max-width);

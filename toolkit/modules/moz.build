@@ -209,6 +209,7 @@ EXTRA_JS_MODULES += [
     "SubDialog.sys.mjs",
     "Timer.sys.mjs",
     "Troubleshoot.sys.mjs",
+    "UnloadableModuleSandbox.sys.mjs",
     "UpdateUtils.sys.mjs",
     "URLKeywordAnalyzer.sys.mjs",
     "URLKeywordStopWords.sys.mjs",

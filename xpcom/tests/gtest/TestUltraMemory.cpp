@@ -13,6 +13,9 @@
 #include "mozilla/ColdMemoryCompressor.h"
 #include "mozilla/CycleCollectedJSContext.h"
 #include "mozilla/MemoryBudgetBroker.h"
+#include "mozilla/SharedROSnapshot.h"
+#include "mozilla/UnifiedDOMHeap.h"
+#include "mozilla/gfx/BlockTextureCompressor.h"
 
 #if !defined(XP_WIN)
 #  include <sys/mman.h>
@@ -284,4 +287,120 @@ TEST(UltraMemory, BufferAllocatorCompactionLiveGC) {
   JS::NonIncrementalGC(cx, JS::GCOptions::Shrink, JS::GCReason::API);
   auto after = JS::GetBufferCompactionStats();
   EXPECT_GE(after.mCompactionsRun, before.mCompactionsRun);
+}
+
+TEST(UltraMemory, SharedROSnapshotSealAndChildMap) {
+  ASSERT_TRUE(SharedROSnapshot::EnsureParentInitialized());
+  EXPECT_TRUE(SharedROSnapshot::VerifyIntegrity());
+  auto ua = SharedROSnapshot::LookupSection(
+      SharedROSnapshot::SectionKind::UACascadeData);
+  EXPECT_GT(ua.Length(), 16u);
+
+  auto roHandle = SharedROSnapshot::CloneReadOnlyHandle();
+  ASSERT_TRUE(bool(roHandle));
+  EXPECT_TRUE(SharedROSnapshot::AttachChildMapping(std::move(roHandle)));
+
+  auto stats = SharedROSnapshot::GetStats();
+  EXPECT_TRUE(stats.mIsSealedReadOnly);
+  EXPECT_TRUE(stats.mChecksumValid);
+  EXPECT_GE(stats.mEntryCount, 4u);
+  EXPECT_GE(stats.mMappedBytes, 4096u);
+}
+
+TEST(UltraMemory, BlockTextureCompressionBC1AndBC3) {
+  using namespace mozilla::gfx;
+  constexpr uint32_t kW = 256;
+  constexpr uint32_t kH = 256;
+  constexpr uint32_t kStride = kW * 4;
+  std::vector<uint8_t> src(kStride * kH);
+  for (uint32_t y = 0; y < kH; ++y) {
+    for (uint32_t x = 0; x < kW; ++x) {
+      size_t off = (size_t(y) * kW + x) * 4;
+      src[off + 0] = uint8_t(x);              // B
+      src[off + 1] = uint8_t(y);              // G
+      src[off + 2] = uint8_t((x + y) >> 1);   // R
+      src[off + 3] = uint8_t(64 + (x >> 1));  // A
+    }
+  }
+
+  CompressedBlockTexture bc1;
+  ASSERT_TRUE(BlockTextureCompressor::CompressBGRA8(
+      src.data(), kW, kH, kStride, BlockTextureFormat::BC1_RGB, &bc1));
+  // 8x compression vs BGRA8 (262144 -> 32768 bytes)
+  EXPECT_EQ(bc1.UncompressedBytes(), 262144u);
+  EXPECT_EQ(bc1.CompressedBytes(), 32768u);
+
+  std::vector<uint8_t> dec1(kStride * kH);
+  ASSERT_TRUE(
+      BlockTextureCompressor::DecompressToBGRA8(bc1, dec1.data(), kStride));
+  double psnr1 = BlockTextureCompressor::ComputePSNR(
+      src.data(), dec1.data(), kW, kH, kStride, /* aIncludeAlpha = */ false);
+  EXPECT_GT(psnr1, 35.0);
+
+  CompressedBlockTexture bc3;
+  ASSERT_TRUE(BlockTextureCompressor::CompressBGRA8(
+      src.data(), kW, kH, kStride, BlockTextureFormat::BC3_RGBA, &bc3));
+  // 4x compression vs BGRA8 (262144 -> 65536 bytes)
+  EXPECT_EQ(bc3.CompressedBytes(), 65536u);
+
+  std::vector<uint8_t> dec3(kStride * kH);
+  ASSERT_TRUE(
+      BlockTextureCompressor::DecompressToBGRA8(bc3, dec3.data(), kStride));
+  double psnr3 = BlockTextureCompressor::ComputePSNR(
+      src.data(), dec3.data(), kW, kH, kStride, /* aIncludeAlpha = */ true);
+  EXPECT_GT(psnr3, 35.0);
+}
+
+namespace {
+struct TestUnifiedNode final : public UnifiedTraceableNode {
+  TestUnifiedNode* mPeer = nullptr;
+  int* mDestroyCounter = nullptr;
+  explicit TestUnifiedNode(int* aCounter) : mDestroyCounter(aCounter) {}
+  ~TestUnifiedNode() override {
+    if (mDestroyCounter) {
+      ++(*mDestroyCounter);
+    }
+  }
+  void TraceUnified(UnifiedDOMHeap& aHeap, JSTracer* aTracer) override {
+    aHeap.TraceEdge(mPeer, aTracer);
+  }
+};
+}  // namespace
+
+TEST(UltraMemory, UnifiedDOMHeapSinglePassCycleGC) {
+  JSContext* cx = mozilla::CycleCollectedJSContext::Get()
+                      ? mozilla::CycleCollectedJSContext::Get()->Context()
+                      : nullptr;
+  if (!cx) {
+    return;
+  }
+  auto& heap = UnifiedDOMHeap::GetMainThread();
+  int destroyed = 0;
+
+  // Create an unreachable cycle (a <-> b) and a rooted live pair (root -> child).
+  auto* a = heap.New<TestUnifiedNode>(&destroyed);
+  auto* b = heap.New<TestUnifiedNode>(&destroyed);
+  a->mPeer = b;
+  b->mPeer = a;
+
+  auto* root = heap.New<TestUnifiedNode>(&destroyed);
+  auto* child = heap.New<TestUnifiedNode>(&destroyed);
+  root->mPeer = child;
+  heap.AddRoot(root);
+
+  auto before = heap.GetStats();
+  EXPECT_GE(before.mLiveNodes, 4u);
+
+  // ONE single SpiderMonkey GC (ZERO Cycle Collector passes!) must collect the
+  // entire unreachable cycle (a, b) while preserving (root, child).
+  JS::PrepareForFullGC(cx);
+  JS::NonIncrementalGC(cx, JS::GCOptions::Normal, JS::GCReason::API);
+  EXPECT_EQ(destroyed, 2);
+  EXPECT_EQ(heap.GetStats().mLiveNodes, before.mLiveNodes - 2u);
+
+  // Unroot and collect the remaining pair in 1 single GC pass.
+  heap.RemoveRoot(root);
+  JS::PrepareForFullGC(cx);
+  JS::NonIncrementalGC(cx, JS::GCOptions::Normal, JS::GCReason::API);
+  EXPECT_EQ(destroyed, 4);
 }

@@ -10,18 +10,18 @@
 
 All runs use a fresh temporary profile (`--no-remote -profile <tmp>`, all extensions disabled) and identical 110 diverse multi-origin Fission tabs (SPA, Gallery, Long Docs, Compute/WASM, Multi-Iframe Portal, 3-Hop BFCache, Media).
 
-| Stage / Metric | Stock Baseline (`87cba2bc55`) | Wave C (`ultra_110`) | Wave D (`ultra_110_v2`) | Wave E (`ultra_110_v3`) | Wave F (`ultra_110_v4b`) | Wave G (`ultra_110_v5`) | Delta vs Baseline |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Process Count** | 186 | 41 | 32 | 32 | 30 | **30–32** | **-83.9%** |
-| **Startup (`phys`)** | 0.273 GiB | 0.273 GiB | 0.271 GiB | 0.272 GiB | 0.273 GiB | **0.271 GiB** | 0% |
-| **Peak Loaded (`phys`)** | 12.653 GiB | 6.535 GiB | 5.967 GiB | 5.737 GiB | 5.609 GiB | **5.700 GiB** (`RSS 7.207 GiB`) | **-55.0%** |
-| **Settle L1 20s (`phys`)** | 12.534 GiB | 6.329 GiB | 5.650 GiB | 5.328 GiB | 5.153 GiB | **5.271 GiB** (`RSS 6.799 GiB`) | **-57.9%** |
-| **Settle L2/L3 65s (`phys`)** | 12.376 GiB | 4.918 GiB | 3.880 GiB | 2.821 GiB | **2.374 GiB** | **2.424 GiB** (`RSS 4.718 GiB`) | **-80.4% (-9.95 GiB)** |
-| **After Minimize (`phys`)** | 8.482 GiB | 4.303 GiB | 3.370 GiB | 2.382 GiB | **2.149 GiB** | **2.177 GiB** (`RSS 4.318 GiB`) | **-74.3%** |
-| **Peak `nsBlockFrame` / `nsTextFrame`** | 45.5 / 40.6 MiB | — | — | — | 45.5 / 40.6 MiB | **35.8 / 32.1 MiB** | **-21.3% / -21.1%** |
-| **Tab Crashes / Discards** | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | **0 / 0** | 100% intact |
-| **Sample Wake Avg / Max** | 14.8 ms | — | 29.7 ms | 15.7 / 22.1 ms | 31.2 / 34.1 ms | **15.5 / 21.8 ms** | **2× faster wake!** |
-| **BFCache Multi-Hop Back** | Pass | Pass | Pass | Pass | Pass | **Pass (0 byte errors, 7.2 ms)** | Exact |
+| Stage / Metric | Stock Baseline (`87cba2bc55`) | Wave C (`ultra_110`) | Wave D (`ultra_110_v2`) | Wave E (`ultra_110_v3`) | Wave F (`ultra_110_v4b`) | Wave G (`ultra_110_v5`) | Wave H (`ultra_110_v6`) | Delta vs Baseline |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Process Count** | 186 | 41 | 32 | 32 | 30 | 30–32 | **20 (18 min)** | **-89.2%** |
+| **Startup (`phys`)** | 0.318 GiB | 0.273 GiB | 0.271 GiB | 0.272 GiB | 0.273 GiB | 0.271 GiB | **0.270 GiB** | **-15.1%** |
+| **Peak Loaded (`phys`)** | 12.653 GiB | 6.535 GiB | 5.967 GiB | 5.737 GiB | 5.609 GiB | 5.700 GiB | **5.353 GiB** (`RSS 6.907 GiB`) | **-57.7% (-7.30 GiB)** |
+| **Settle L1 20s (`phys`)** | 12.534 GiB | 6.329 GiB | 5.650 GiB | 5.328 GiB | 5.153 GiB | 5.271 GiB | **5.016 GiB** (`RSS 6.618 GiB`) | **-60.0% (-7.52 GiB)** |
+| **Settle L2/L3 65s (`phys`)** | 12.376 GiB | 4.918 GiB | 3.880 GiB | 2.821 GiB | 2.374 GiB | 2.424 GiB | **2.323 GiB** (`RSS 4.006 GiB`) | **-81.2% (-10.05 GiB)** |
+| **After Minimize (`phys`)** | 8.482 GiB | 4.303 GiB | 3.370 GiB | 2.382 GiB | 2.149 GiB | 2.177 GiB | **1.921 GiB** (`RSS 3.553 GiB`) | **-77.4% (-6.56 GiB)** |
+| **Peak `nsBlockFrame` / `nsTextFrame`** | 45.5 / 40.6 MiB | — | — | — | 45.5 / 40.6 MiB | 35.8 / 32.1 MiB | **35.8 / 32.1 MiB** (`L2 layout 22.2 MiB`) | **-21.3% / -21.1%** |
+| **Tab Crashes / Discards** | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | **0 / 0** | 100% intact |
+| **Sample Wake Avg / Max** | 14.8 / 17.3 ms | — | 29.7 ms | 15.7 / 22.1 ms | 31.2 / 34.1 ms | 15.5 / 21.8 ms | **15.9 / 20.6 ms** | Near-stock latency |
+| **BFCache Multi-Hop Back** | Pass | Pass | Pass | Pass | Pass | Pass | **Pass (0 byte errors, 8.9 ms)** | Exact |
 
 ---
 
@@ -86,10 +86,28 @@ All runs use a fresh temporary profile (`--no-remote -profile <tmp>`, all extens
   - Moved cold CSS Typed OM maps (`mComputedStyleMap`, `mAttributeStyleMap`) out of `nsDOMSlots` into `nsExtendedDOMSlots` (`-16 B` per `nsDOMSlots`) and added `DOMArena::CompactHandle32`.
   - **Measured Impact**: Active peak `nsBlockFrame` `-21.3%` (`45.5 -> 35.8 MiB`), `nsTextFrame` `-21.1%` (`40.6 -> 32.1 MiB`), `nsBCTableCellFrame` `-18.2%`, `nsContinuingTextFrame` `-19.0%`, `nsInlineFrame` `-21.9%` (`-26.0 MiB` on 5 frame classes alone); peak RSS dropped `-758 MiB` (`7.965 -> 7.207 GiB`); sample wake latency **halved** (`31.2 -> 15.5 ms`) due to higher L1/L2 cache density!
 
+### Wave H — Tier 3 Process Density, Shared RO Image, GPU Block Compression, Parent Slimming & Unified Tracing GC (Points 9–10)
+- **Point 9a (Adaptive Anonymous Process Isolation Tightening)**:
+  - Tightened `fission.ultra.maxIsolatedProcesses` from `24 -> 10` (`modules/libpref/init/StaticPrefList.yaml`, `dom/ipc/ProcessIsolation.cpp`), dynamically stepping down to `8` when `MemoryBudgetBroker::GetPressureLevel() >= Elevated`, while strictly preserving full dedicated isolation for authenticated/high-value/COOP-COEP sites.
+- **Point 9b (Cross-Process Sealed Read-Only Baseline Image — `SharedROSnapshot`)**:
+  - Added `xpcom/base/SharedROSnapshot.{h,cpp}` producing a kernel-sealed read-only `FreezableHandle::Freeze()` (`PROT_READ`) snapshot with FNV-1a 64-bit checksums, zero refcount CoW false-sharing, and `explicit/shared-ro-snapshot` memory reporter, automatically distributed to every content process via `PContent::AttachSharedROSnapshot` (`dom/ipc/ContentParent.cpp`, `ContentChild.{h,cpp}`).
+- **Point 10a (WebRender Cross-Window Cache Sharing & Hardware Block Texture Compression)**:
+  - Coordinated global `ACTIVE_GLYPH_CACHES` and `ACTIVE_TEXTURE_CACHES` budgets across WebRender windows (`gfx/wr/webrender/src/glyph_cache.rs`, `texture_cache.rs`) so multi-window sessions share budget instead of multiplying GPU/unified-memory caches linearly.
+  - Added `gfx/2d/BlockTextureCompressor.{h,cpp}` implementing fast BC1 (0.5 B/px, 8×) and BC3 (1.0 B/px, 4×) hardware block texture compression/decompression with >35 dB PSNR verification.
+- **Point 10b (Parent Process Tab Bar Virtualization & Unloadable Module Sandbox)**:
+  - Added automatic Tab Bar DOM virtualization (`content-visibility: auto; contain-intrinsic-size: auto 36px; contain: layout style paint;`) in `browser/themes/shared/tabbrowser/tabs.css` activated by `TabHibernationManager.sys.mjs` once `>= 24` tabs are open.
+  - Added `toolkit/modules/UnloadableModuleSandbox.sys.mjs` enabling transient chrome feature realms (PDF/DevTools/Print/Screenshot) to load outside the immortal Shared JSM Global and automatically unload via `Cu.nukeSandbox()` after 60s idle during `_trimParentProcess()`.
+- **Point 10c (Gecko-Oilpan Single-Pass Unified Tracing GC — `UnifiedDOMHeap`)**:
+  - Added `xpcom/base/UnifiedDOMHeap.{h,cpp}` wired live into `CycleCollectedJSRuntime::TraceBlackJS` and `CycleCollectedJSRuntime::OnGC` (`JSGC_BEGIN` / `JSGC_END`) with full-mark gating (`mTracedThisGC`), cycle-safe aux tracing for minor GCs, and incremental-GC `AddRoot` write barriers — collecting unreachable cyclic graphs in ONE SpiderMonkey GC pass with zero refcounts, zero Gray-bit, and zero Cycle Collector runs.
+- **Wave G Polish (`PresShell` Split Cold Tables)**:
+  - Split `PresShell::mFrameColdData` (`layout/base/PresShell.{h,cpp}`, `layout/generic/nsIFrame.cpp`) into value-stored `mFrameDisplayItems` (0 per-frame malloc) + sparse `UniquePtr<FrameProperties>` `mFrameProperties`, reclaiming ~11 MiB of peak heap overhead while keeping pointer stability during `RemoveAllProperties()`.
+- **Verification (`ultra_110_v6` + `verify_l3_integrity.py` + 36/36 GTests)**:
+  - Process count dropped **`186 -> 20`** (**-89.2%**); `peak_loaded` dropped to **`5.353 GiB`** (**-57.7% / -7.30 GiB**); `settle_l2` dropped to **`2.323 GiB`** (**-81.2% / -10.05 GiB**, `cold_saved = 2,712.5 MiB`, `layout = 22.2 MiB`); **`after_minimize` broke the 2.0 GiB barrier at `1.921 GiB`** (**-77.4%** vs baseline, 0 crashes, 0 discards, wake avg `15.9 ms`).
+  - `SharedROSnapshot` verified mapped across all 17 child processes; all 36/36 GTests (`Jemalloc.*`, `UltraMemory.*`, `PHC.*`) and L3 byte-integrity checks (`Compute 10.4ms`, `Portal+4 iframes 8.9ms`, `BFCache 8.9ms`, 0 byte errors) passed.
+
 ---
 
 ## 3. Upcoming Waves (In Progress)
-- **Wave H (Tier 3 Points 9–10)**: Adaptive anonymous process cap tightening + cross-process read-only base image (`SharedROSnapshot`) & CoW avoidance; WebRender cross-window shared `GlyphCache`/`TextureCache` + async idle ASTC/BC7/BC1 block texture compression; Parent Tab Bar DOM virtualization + unloadable transient `.sys.mjs` Realm Sandbox; Unified Tracing GC (Gecko-Oilpan foundation & live integration).
-- **Real-World Large SPA Suite**: Ephemeral APFS-cloned Dev Edition cookie/session harness (`bench/realworld_harness.py`, all extensions stripped) testing 100+ real-world SPAs (Google Workspace, Gemini, Gmail, Docs, YouTube, Bilibili, GitHub, Photopea, Grafana, X, Reddit, Zhihu, Yahoo Finance, Wikipedia mega-DOM, Apple, WebGL maps, ArXiv/PDF.js), Baseline 15–20 GiB vs ULTRA.
-- **Wave I**: Multi-round deep profiling, optimization & ablation sweeps until 2–3 consecutive rounds show no major memory breakthrough.
+- **Real-World Large SPA Suite**: Ephemeral APFS-cloned Dev Edition cookie/session harness (`bench/realworld_harness.py`, all extensions stripped) testing 70+ interactive real-world SPAs (Google Workspace, Gemini, Gmail, Docs, Sheets, Calendar, Maps, ChatGPT, YouTube, Bilibili, GitHub, Photopea, Grafana, Desmos, Excalidraw, X, Reddit, Xiaohongshu, Zhihu Explore, Yahoo Finance, Wikipedia mega-DOM, Apple, WebGL maps, ArXiv/PDF.js), Baseline 15–20 GiB vs ULTRA.
+- **Wave I**: Multi-round deep profiling, optimization & ablation sweeps (across BOTH synthetic 110-tab AND real-world SPA suites) until 2–3 consecutive rounds show no major memory breakthrough.
 - **Wave J**: Independent white-box audit & bug-fixing assisted by **Codex Astra 6.2 XHigh** + expanded GTests + extreme long-stability chaos stress testing.

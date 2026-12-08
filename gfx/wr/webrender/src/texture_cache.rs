@@ -601,6 +601,18 @@ pub struct TextureCache {
     bytes_allocated: [usize ; BudgetType::COUNT],
 }
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+// Firefox ULTRA (Wave H, Point 10): Cross-window TextureCache coordinator so
+// multiple browser windows share one global GPU/SWGL texture cache budget.
+static ACTIVE_TEXTURE_CACHES: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for TextureCache {
+    fn drop(&mut self) {
+        ACTIVE_TEXTURE_CACHES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl TextureCache {
     /// The maximum number of items that will be evicted per frame. This limit helps avoid jank
     /// on frames where we want to evict a large number of items. Instead, we'd prefer to drop
@@ -625,6 +637,7 @@ impl TextureCache {
         );
 
         let next_texture_id = CacheTextureId(1);
+        ACTIVE_TEXTURE_CACHES.fetch_add(1, Ordering::Relaxed);
 
         TextureCache {
             shared_textures: SharedTextures::new(color_formats, config),
@@ -1183,6 +1196,11 @@ impl TextureCache {
 
         let threshold = self.get_eviction_threshold(budget_type);
         let bytes_allocated = self.bytes_allocated[budget_type as usize];
+        // Scale per-window cache threshold down proportionally when multiple
+        // browser windows are active so total cross-window texture residency
+        // remains bounded.
+        let active_windows = ACTIVE_TEXTURE_CACHES.load(Ordering::Relaxed).max(1);
+        let threshold = (threshold / active_windows).max(256 * 1024);
 
         let uses_multiple_atlases = self.shared_textures.has_multiple_textures(budget_type);
 

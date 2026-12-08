@@ -52,6 +52,7 @@
 // traversed.
 
 #include "mozilla/CycleCollectedJSRuntime.h"
+#include "mozilla/UnifiedDOMHeap.h"
 
 #include <algorithm>
 #include <utility>
@@ -1065,6 +1066,11 @@ void CycleCollectedJSRuntime::TraceBlackJS(JSTracer* aTracer, void* aData) {
   CycleCollectedJSRuntime* self = static_cast<CycleCollectedJSRuntime*>(aData);
 
   self->TraceNativeBlackRoots(aTracer);
+  // Firefox ULTRA (Wave H, Point 10): Trace Gecko-Oilpan UnifiedDOMHeap
+  // roots & JS wrapper edges directly in SpiderMonkey's single-pass mark phase.
+  if (NS_IsMainThread()) {
+    UnifiedDOMHeap::GetMainThread().TraceFromSpiderMonkey(aTracer);
+  }
 }
 
 /* static */
@@ -2043,9 +2049,15 @@ void CycleCollectedJSRuntime::OnGC(JSContext* aContext, JSGCStatus aStatus,
       MOZ_RELEASE_ASSERT(mTraceState.is<Nothing>());
       nsCycleCollector_prepareForGarbageCollection();
       PrepareWaitingZonesForGC(aReason);
+      if (NS_IsMainThread()) {
+        UnifiedDOMHeap::GetMainThread().OnGCBegin();
+      }
       break;
     case JSGC_END: {
       MOZ_RELEASE_ASSERT(mTraceState.is<Nothing>());
+      if (NS_IsMainThread()) {
+        UnifiedDOMHeap::GetMainThread().OnGCEnd();
+      }
       if (mOutOfMemoryState == OOMState::Reported) {
         AnnotateAndSetOutOfMemory(&mOutOfMemoryState, OOMState::Recovered);
       }

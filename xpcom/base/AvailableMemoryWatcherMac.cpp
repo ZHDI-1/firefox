@@ -135,7 +135,7 @@ class nsAvailableMemoryWatcher final : public nsITimerCallback,
   static const uint32_t kPollingIntervalDefaultMS;
 
   static constexpr char kResponseOnWarn[] = "browser.lowMemoryResponseOnWarn";
-  static const bool kResponseLevelOnWarnDefault = false;
+  static const bool kResponseLevelOnWarnDefault = true;
 
   // Init has been called.
   bool mInitialized;
@@ -460,6 +460,13 @@ void nsAvailableMemoryWatcher::AddChildAnnotations(
 }
 
 void nsAvailableMemoryWatcher::LowMemoryResponse() {
+  // On WARN level, issue internal memory-pressure first to shed caches, dirty
+  // pages, and transient layout/WebRender buffers without prematurely unloading
+  // user tabs. On CRITICAL level, both issue memory-pressure and unload tabs.
+  if (mLevel == MacMemoryPressureLevel::Value::eWarning) {
+    OnUnloadAttemptCompleted(NS_ERROR_NOT_AVAILABLE);
+    return;
+  }
   if (mResponseMask & ResponseMask::eTabUnload) {
     MP_LOG("Attempting tab unload");
     mTabUnloader->UnloadTabAsync();
@@ -489,10 +496,16 @@ nsAvailableMemoryWatcher::OnUnloadAttemptCompleted(nsresult aResult) {
   // OSes and so they are guarded by the mutex.
   MutexAutoLock lock(mMutex);
   switch (aResult) {
-    // A tab was unloaded successfully.
+    // A tab was unloaded successfully. Also trigger internal memory-pressure
+    // so dirty pages, RDL, ImageLib and WebRender caches shed immediately.
     case NS_OK:
       MP_LOG("Tab unloaded");
       ++mNumOfTabUnloading;
+      if ((mResponseMask & ResponseMask::eInternalMemoryPressure) &&
+          (mNumOfMemoryPressure == 0 || (mNumOfTabUnloading % 3) == 0)) {
+        ++mNumOfMemoryPressure;
+        NS_NotifyOfEventualMemoryPressure(MemoryPressureState::LowMemory);
+      }
       break;
 
     // Either the tab unloader found no unloadable tabs OR we've been called

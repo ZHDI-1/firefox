@@ -335,8 +335,10 @@ void nsAvailableMemoryWatcher::StopPolling(const MutexAutoLock&) {
 
 void nsAvailableMemoryWatcher::StopPollingIfUserIdle(
     const MutexAutoLock& aLock) {
-  if (!mInteracting) {
-    StopPolling(aLock);
+  // Keep a low-frequency 30s fallback poll while user is inactive instead of
+  // halting monitoring completely, so unattended background leaks still recover.
+  if (!mInteracting && mPolling && mTimer) {
+    mTimer->SetDelay(std::max<uint32_t>(mPollingInterval * 3, 30000));
   }
 }
 

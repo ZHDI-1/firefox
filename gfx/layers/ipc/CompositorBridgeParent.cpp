@@ -4,6 +4,10 @@
 
 #include "mozilla/layers/CompositorBridgeParent.h"
 
+#ifdef MOZ_MEMORY
+#  include "mozmemory.h"
+#endif
+
 #include <stdint.h>  // for uint64_t
 #include <stdio.h>   // for fprintf, stdout
 
@@ -1273,6 +1277,9 @@ void CompositorBridgeParent::NotifyMemoryPressure() {
       api->NotifyMemoryPressure();
     }
   }
+#ifdef MOZ_MEMORY
+  jemalloc_free_dirty_pages();
+#endif
 }
 
 void CompositorBridgeParent::AccumulateMemoryReport(wr::MemoryReport* aReport) {

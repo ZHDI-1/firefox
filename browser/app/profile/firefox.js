@@ -1262,16 +1262,12 @@ pref("browser.tabs.groups.smart.userEnabled", true);
 
 pref("security.allow_parent_unrestricted_js_loads", false);
 
-// Unload tabs when available memory is running low
-#if defined(XP_MACOSX) || defined(XP_WIN)
-    pref("browser.tabs.unloadOnLowMemory", true);
-#else
-    pref("browser.tabs.unloadOnLowMemory", false);
-#endif
+// Unload tabs when available memory is running low (enabled on all desktop OSes)
+pref("browser.tabs.unloadOnLowMemory", true);
 
-// Tab Unloader does not unload tabs whose last inactive period is longer than
+// Tab Unloader does not unload tabs whose last inactive period is shorter than
 // this value (in milliseconds).
-pref("browser.tabs.min_inactive_duration_before_unload", 600000);
+pref("browser.tabs.min_inactive_duration_before_unload", 300000);
 
 // Does middleclick paste of clipboard to new tab button
 #ifdef UNIX_BUT_NOT_MAC
@@ -1299,22 +1295,11 @@ pref("browser.tabs.contextmenu.altstructure.enabled", false);
   //      unloading to occur.
   // 0x2: Issue the internal "memory-pressure" notification to reduce memory use
   // 0x3: Both 0x1 and 0x2.
-  #if defined(NIGHTLY_BUILD)
   pref("browser.lowMemoryResponseMask", 3);
-  #else
-  pref("browser.lowMemoryResponseMask", 0);
-  #endif
 
-  // Controls which macOS memory-pressure level triggers the browser low memory
-  // response. Changes to the pref take effect immediately. Browser restart not
-  // required. By default, use the "critical" level as that occurs after "warn"
-  // and we only want to trigger the low memory reponse when necessary.
-  // The macOS system memory-pressure level is either none, "warn", or
-  // "critical". The OS notifies the browser when the level changes. A false
-  // value for the pref indicates the low memory response should occur when
-  // reaching the "critical" level. A true value indicates the response should
-  // occur when reaching the "warn" level.
-  pref("browser.lowMemoryResponseOnWarn", false);
+  // Respond at "warn" (internal memory-pressure cache shedding) and escalate
+  // to tab unloading at "critical".
+  pref("browser.lowMemoryResponseOnWarn", true);
 #endif
 
 pref("browser.ctrlTab.sortByRecentlyUsed", false);

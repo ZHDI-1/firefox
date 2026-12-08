@@ -296,10 +296,23 @@ bool nsAvailableMemoryWatcher::IsMemoryLow() {
   unsigned long memoryAsPercentage =
       (memInfo.memAvailable * 100) / memInfo.memTotal;
 
-  return memoryAsPercentage <=
-             StaticPrefs::browser_low_commit_space_threshold_percent() ||
-         memInfo.memAvailable <
-             StaticPrefs::browser_low_commit_space_threshold_mb() * 1024;
+  if (memoryAsPercentage <=
+          StaticPrefs::browser_low_commit_space_threshold_percent() ||
+      memInfo.memAvailable <
+          StaticPrefs::browser_low_commit_space_threshold_mb() * 1024) {
+    return true;
+  }
+
+  // Also check Linux kernel PSI (Pressure Stall Information) so severe memory
+  // thrashing triggers mitigation before /proc/meminfo hits the hard floor.
+  PSIInfo psi{};
+  if (NS_SUCCEEDED(ReadPSIFile("/proc/pressure/memory", psi))) {
+    // PSI avg10 values are scaled by 100 (e.g., 2500 = 25.00%, 500 = 5.00%).
+    if (psi.full_avg10 >= 500 || psi.some_avg10 >= 2500) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void nsAvailableMemoryWatcher::ShutDown() {
@@ -467,10 +480,13 @@ void nsAvailableMemoryWatcher::MaybeHandleHighMemory() {
 // on the new interval.
 void nsAvailableMemoryWatcher::StartPolling(const MutexAutoLock& aLock)
     MOZ_REQUIRES(mMutex) {
-  // Determine the effective polling interval up-front.
+  // Determine the effective polling interval up-front. When the user is
+  // inactive, back off to a low-frequency 30s check instead of halting memory
+  // monitoring completely (prevents unattended leak OOMs).
   uint32_t pollingInterval = mUnderMemoryPressure
                                  ? kLowMemoryPollingIntervalMS
-                                 : kHighMemoryPollingIntervalMS;
+                                 : (mInteracting ? kHighMemoryPollingIntervalMS
+                                                 : 30000);
   // For tests, enforce a very small interval to speed up polling.
   if (gIsGtest || mIsTesting) {
     pollingInterval = 10;
@@ -501,10 +517,9 @@ nsAvailableMemoryWatcher::Observe(nsISupports* aSubject, const char* aTopic,
   } else {
     MutexAutoLock lock(mMutex);
     if (mTimer) {
-      if (strcmp(aTopic, "user-interaction-active") == 0) {
+      if (strcmp(aTopic, "user-interaction-active") == 0 ||
+          strcmp(aTopic, "user-interaction-inactive") == 0) {
         StartPolling(lock);
-      } else if (strcmp(aTopic, "user-interaction-inactive") == 0) {
-        StopPolling(lock);
       }
     }
   }

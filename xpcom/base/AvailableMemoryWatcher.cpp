@@ -130,9 +130,15 @@ nsresult nsAvailableMemoryWatcherBase::OnUnloadAttemptCompleted(
     nsresult aResult) {
   MutexAutoLock lock(mMutex);
   switch (aResult) {
-    // A tab was unloaded successfully.
+    // A tab was unloaded successfully. Also dispatch internal memory-pressure
+    // on the first unload attempt (or periodically) instead of withholding
+    // cache/GC/dirty-page reclamation until every discardable tab is gone.
     case NS_OK:
       ++mNumOfTabUnloading;
+      if (mNumOfMemoryPressure == 0 || (mNumOfTabUnloading % 3) == 0) {
+        ++mNumOfMemoryPressure;
+        NS_NotifyOfEventualMemoryPressure(MemoryPressureState::LowMemory);
+      }
       break;
 
     // There was no unloadable tab.

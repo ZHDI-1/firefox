@@ -9554,20 +9554,20 @@
 # Firefox.
 - name: image.mem.shared.unmap.force-enabled
   type: bool
-  value: false
+  value: true
   mirror: once
 
 # Minimum timeout to unmap shared surfaces since they have been last used,
 # in milliseconds.
 - name: image.mem.shared.unmap.min_expiration_ms
   type: uint32_t
-  value: 60*1000
+  value: 10*1000
   mirror: once
 
 # Mininum size for shared surfaces to consider unmapping, in kilobytes.
 - name: image.mem.shared.unmap.min_threshold_kb
   type: uint32_t
-  value: 100
+  value: 32
   mirror: once
 
 # How much of the data in the surface cache is discarded when we get a memory
@@ -9584,14 +9584,14 @@
 # Maximum size for the surface cache, in kilobytes.
 - name: image.mem.surfacecache.max_size_kb
   type: uint32_t
-  value: 2024 * 1024
+  value: 256 * 1024
   mirror: once
 
 # Minimum timeout for expiring unused images from the surface cache, in
 # milliseconds. This controls how long we store cached temporary surfaces.
 - name: image.mem.surfacecache.min_expiration_ms
   type: uint32_t
-  value: 60*1000
+  value: 10*1000
   mirror: once
 
 # The surface cache's size, within the constraints of the maximum size set
@@ -9600,7 +9600,7 @@
 # 1/4 of main memory.  The default should be a good balance for most systems.
 - name: image.mem.surfacecache.size_factor
   type: uint32_t
-  value: 4
+  value: 16
   mirror: once
 
 # Maximum size in kilobytes that we allow to allocate an imgFrame, meant for

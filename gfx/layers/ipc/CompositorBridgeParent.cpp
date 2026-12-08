@@ -1279,6 +1279,9 @@ void CompositorBridgeParent::NotifyMemoryPressure() {
   }
 #ifdef MOZ_MEMORY
   jemalloc_free_dirty_pages();
+#  ifdef XP_DARWIN
+  jemalloc_purge_freed_pages();
+#  endif
 #endif
 }
 

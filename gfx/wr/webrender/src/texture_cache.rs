@@ -532,11 +532,11 @@ pub struct TextureCacheConfig {
 
 impl TextureCacheConfig {
     pub const DEFAULT: Self = TextureCacheConfig {
-        color8_linear_texture_size: 2048,
+        color8_linear_texture_size: 1024,
         color8_nearest_texture_size: 512,
-        color8_glyph_texture_size: 2048,
-        alpha8_texture_size: 1024,
-        alpha8_glyph_texture_size: 2048,
+        color8_glyph_texture_size: 1024,
+        alpha8_texture_size: 512,
+        alpha8_glyph_texture_size: 1024,
         alpha16_texture_size: 512,
     };
 }
@@ -606,7 +606,7 @@ impl TextureCache {
     /// on frames where we want to evict a large number of items. Instead, we'd prefer to drop
     /// the items incrementally over a number of frames, even if that means the total allocated
     /// size of the cache is above the desired threshold for a small number of frames.
-    const MAX_EVICTIONS_PER_FRAME: usize = 32;
+    const MAX_EVICTIONS_PER_FRAME: usize = 64;
 
     pub fn new(
         max_texture_size: i32,
@@ -1123,7 +1123,7 @@ impl TextureCache {
             // to save GPU memory. Batching / draw call concerns do not apply
             // to standalone textures, because unused textures don't cause
             // extra draw calls.
-            return 8 * 1024 * 1024;
+            return 2 * 1024 * 1024;
         }
 
         // For shared textures, evicting an entry only frees up GPU memory if it
@@ -1197,13 +1197,13 @@ impl TextureCache {
         // Number of frames since last use that is considered too recent for eviction,
         // depending on the cache pressure.
         let age_theshold = match bytes_allocated / threshold {
-            0 => 400,
-            1 => 200,
-            2 => 100,
-            3 => 50,
-            4 => 25,
-            5 => 10,
-            6 => 5,
+            0 => 120,
+            1 => 60,
+            2 => 30,
+            3 => 15,
+            4 => 8,
+            5 => 4,
+            6 => 2,
             _ => 1,
         };
 

@@ -1608,7 +1608,7 @@ impl RenderBackend {
                             resource_updates,
                             memory_pressure: true,
                             discard_active_documents: false,
-                            trim_upload_buffers: false,
+                            trim_upload_buffers: true,
                         };
                         win.send(msg);
                         win.notifier.wake_up(false);

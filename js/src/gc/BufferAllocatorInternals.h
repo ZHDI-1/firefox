@@ -451,6 +451,9 @@ constexpr size_t FirstMediumAllocOffset = BufferChunk::firstAllocOffset();
 struct SmallBufferRegion : public AllocSpace<SmallBufferRegion, SmallRegionSize,
                                              SmallAllocGranularity> {
   MainThreadOrGCTaskData<bool> hasNurseryOwnedAllocs_;
+  // Firefox ULTRA (Wave G, Point 7): True while this sparse SmallBufferRegion
+  // is being evacuated during Compacting GC.
+  MainThreadOrGCTaskData<bool> isCompactingSource{false};
 
   static SmallBufferRegion* from(void* alloc) {
     uintptr_t addr = uintptr_t(alloc) & ~SmallRegionMask;

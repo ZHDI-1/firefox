@@ -36,6 +36,92 @@ class MOZ_RAII AutoPresArenaAffinity {
   uint32_t mPrevTag;
   static uint32_t sCurrentTag;
 };
+
+// Firefox ULTRA (Wave G, Point 8): 8 GiB process-wide virtual address cage for
+// PresArena 1 MiB superblocks + 32-bit shifted relative frame handle (4 B vs
+// 8 B on 64-bit, addressing up to 32 GiB at 8-byte alignment).
+#ifdef HAVE_64BIT_BUILD
+extern uintptr_t gFrameArenaCageBase;
+#endif
+
+template <typename T>
+class CompactFramePtr32 {
+#ifdef HAVE_64BIT_BUILD
+ public:
+  constexpr CompactFramePtr32() = default;
+  constexpr CompactFramePtr32(std::nullptr_t) : mEncoded(0) {}
+  explicit CompactFramePtr32(T* aPtr) { Set(aPtr); }
+
+  void Set(T* aPtr) {
+    if (!aPtr) {
+      mEncoded = 0;
+      return;
+    }
+    uintptr_t addr = reinterpret_cast<uintptr_t>(aPtr);
+    uintptr_t base = gFrameArenaCageBase;
+    MOZ_ASSERT(base != 0 && addr > base,
+               "Frame pointer outside FrameArenaCage");
+    uintptr_t delta = addr - base;
+    MOZ_ASSERT((delta & 7u) == 0u, "Frame pointer must be 8-byte aligned");
+    MOZ_ASSERT((delta >> 3) <= UINT32_MAX,
+               "Frame pointer exceeds 32 GiB FrameArenaCage span");
+    mEncoded = static_cast<uint32_t>(delta >> 3);
+  }
+
+  T* Get() const {
+    if (!mEncoded) {
+      return nullptr;
+    }
+    return reinterpret_cast<T*>(gFrameArenaCageBase +
+                                (static_cast<uintptr_t>(mEncoded) << 3));
+  }
+
+  operator T*() const { return Get(); }
+  T* operator->() const { return Get(); }
+  explicit operator bool() const { return mEncoded != 0; }
+
+  CompactFramePtr32& operator=(T* aPtr) {
+    Set(aPtr);
+    return *this;
+  }
+  CompactFramePtr32& operator=(std::nullptr_t) {
+    mEncoded = 0;
+    return *this;
+  }
+
+  uint32_t Raw() const { return mEncoded; }
+
+ private:
+  uint32_t mEncoded = 0;
+#else
+ public:
+  constexpr CompactFramePtr32() = default;
+  constexpr CompactFramePtr32(std::nullptr_t) : mPtr(nullptr) {}
+  explicit CompactFramePtr32(T* aPtr) : mPtr(aPtr) {}
+
+  void Set(T* aPtr) { mPtr = aPtr; }
+  T* Get() const { return mPtr; }
+  operator T*() const { return mPtr; }
+  T* operator->() const { return mPtr; }
+  explicit operator bool() const { return mPtr != nullptr; }
+
+  CompactFramePtr32& operator=(T* aPtr) {
+    mPtr = aPtr;
+    return *this;
+  }
+  CompactFramePtr32& operator=(std::nullptr_t) {
+    mPtr = nullptr;
+    return *this;
+  }
+
+ private:
+  T* mPtr = nullptr;
+#endif
+};
+
+static_assert(sizeof(CompactFramePtr32<void>) == 4,
+              "CompactFramePtr32 must remain 4 bytes");
+
 }  // namespace mozilla
 
 namespace mozilla::detail {

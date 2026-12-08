@@ -10711,9 +10711,38 @@ void PresShell::HibernateFrameTree() {
     }
   }
 
-  // Immediately decommit now-empty FrameArena / DisplayListArena slabs.
+  // Immediately decommit now-empty FrameArena / DisplayListArena slabs and
+  // shrink the sparse frame cold-data table when empty.
+  if (mFrameColdData.IsEmpty()) {
+    mFrameColdData.Clear();
+  }
   FrameArena::Purge(/* aAll = */ true);
   DisplayListArena::Purge(/* aAll = */ true);
+}
+
+PresShell::FrameColdData* PresShell::GetFrameColdData(
+    const nsIFrame* aFrame) const {
+  auto entry = mFrameColdData.Lookup(aFrame);
+  return entry ? entry.Data().get() : nullptr;
+}
+
+PresShell::FrameColdData& PresShell::EnsureFrameColdData(
+    const nsIFrame* aFrame) {
+  auto& slot = mFrameColdData.LookupOrInsertWith(
+      aFrame, []() { return std::make_unique<FrameColdData>(); });
+  return *slot;
+}
+
+void PresShell::ReleaseFrameColdDataIfEmpty(const nsIFrame* aFrame) {
+  auto entry = mFrameColdData.Lookup(aFrame);
+  if (entry && entry.Data()->mProperties.IsEmpty() &&
+      entry.Data()->mDisplayItems.IsEmpty()) {
+    entry.Remove();
+  }
+}
+
+void PresShell::RemoveFrameColdData(const nsIFrame* aFrame) {
+  mFrameColdData.Remove(aFrame);
 }
 
 void PresShell::RestoreHibernatedFrameTree() {
@@ -12513,7 +12542,11 @@ void PresShell::AddSizeOfIncludingThis(nsWindowSizes& aSizes) const {
       mApproximatelyVisibleFrames.ShallowSizeOfExcludingThis(mallocSizeOf) +
       mFramesToDirty.ShallowSizeOfExcludingThis(mallocSizeOf) +
       mPendingScrollAnchorSelection.ShallowSizeOfExcludingThis(mallocSizeOf) +
-      mPendingScrollAnchorAdjustment.ShallowSizeOfExcludingThis(mallocSizeOf);
+      mPendingScrollAnchorAdjustment.ShallowSizeOfExcludingThis(mallocSizeOf) +
+      mFrameColdData.ShallowSizeOfExcludingThis(mallocSizeOf);
+  for (const auto& entry : mFrameColdData) {
+    aSizes.mLayoutFramePropertiesSize += mallocSizeOf(entry.GetData().get());
+  }
 
   aSizes.mLayoutTextRunsSize += SizeOfTextRuns(mallocSizeOf);
 

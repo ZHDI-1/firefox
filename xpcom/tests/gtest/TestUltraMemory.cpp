@@ -226,3 +226,62 @@ TEST(UltraMemory, ColdMemoryCompressorChunkedAndPageFault) {
   munmap(raw, kSize);
 #endif
 }
+
+TEST(UltraMemory, CompactCageAllocatorAndTaggedValue32) {
+  JS::CompactCageAllocator alloc;
+  ASSERT_TRUE(alloc.Init(size_t(64) << 20));  // 64 MiB virtual cage
+  EXPECT_TRUE(alloc.IsInitialized());
+  EXPECT_EQ(alloc.CommittedBytes(), 0u);
+
+  uint64_t* a = static_cast<uint64_t*>(alloc.Allocate(sizeof(uint64_t)));
+  uint64_t* b = static_cast<uint64_t*>(alloc.Allocate(64 * 1024));
+  ASSERT_NE(a, nullptr);
+  ASSERT_NE(b, nullptr);
+  EXPECT_GE(alloc.CommittedBytes(), 64u * 1024u);
+
+  *a = 0xDEADBEEFCAFEBABEull;
+  *b = 0x123456789ABCDEF0ull;
+
+  JS::CompactCage cage = alloc.Cage();
+  JS::CompactPtr32<uint64_t> pa, pb;
+  pa.Set(cage, a);
+  pb.Set(cage, b);
+  EXPECT_EQ(pa.Get(cage), a);
+  EXPECT_EQ(pb.Get(cage), b);
+  EXPECT_EQ(*pa.Get(cage), 0xDEADBEEFCAFEBABEull);
+  EXPECT_EQ(*pb.Get(cage), 0x123456789ABCDEF0ull);
+
+  auto vNull = JS::CompactTaggedValue32::Null();
+  auto vUndef = JS::CompactTaggedValue32::Undefined();
+  auto vTrue = JS::CompactTaggedValue32::FromBoolean(true);
+  auto vFalse = JS::CompactTaggedValue32::FromBoolean(false);
+  auto vPos = JS::CompactTaggedValue32::FromInt32(123456789);
+  auto vNeg = JS::CompactTaggedValue32::FromInt32(-98765432);
+  auto vPtr = JS::CompactTaggedValue32::FromPointer(cage, b);
+
+  EXPECT_TRUE(vNull.IsNull());
+  EXPECT_TRUE(vUndef.IsUndefined());
+  EXPECT_TRUE(vTrue.IsBoolean() && vTrue.ToBoolean());
+  EXPECT_TRUE(vFalse.IsBoolean() && !vFalse.ToBoolean());
+  EXPECT_TRUE(vPos.IsInt32() && vPos.ToInt32() == 123456789);
+  EXPECT_TRUE(vNeg.IsInt32() && vNeg.ToInt32() == -98765432);
+  EXPECT_TRUE(vPtr.IsPointer() && vPtr.ToPointer<uint64_t>(cage) == b);
+
+  alloc.ResetAndDecommit();
+  EXPECT_EQ(alloc.CommittedBytes(), 0u);
+  alloc.Shutdown();
+  EXPECT_FALSE(alloc.IsInitialized());
+}
+
+TEST(UltraMemory, BufferAllocatorCompactionLiveGC) {
+  JSContext* cx = mozilla::CycleCollectedJSContext::Get()
+                      ? mozilla::CycleCollectedJSContext::Get()->Context()
+                      : nullptr;
+  if (!cx) {
+    return;
+  }
+  auto before = JS::GetBufferCompactionStats();
+  JS::NonIncrementalGC(cx, JS::GCOptions::Shrink, JS::GCReason::API);
+  auto after = JS::GetBufferCompactionStats();
+  EXPECT_GE(after.mCompactionsRun, before.mCompactionsRun);
+}

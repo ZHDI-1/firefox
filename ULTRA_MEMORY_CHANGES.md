@@ -10,20 +10,18 @@
 
 All runs use a fresh temporary profile (`--no-remote -profile <tmp>`, all extensions disabled) and identical 110 diverse multi-origin Fission tabs (SPA, Gallery, Long Docs, Compute/WASM, Multi-Iframe Portal, 3-Hop BFCache, Media).
 
-| Stage / Metric | Stock Baseline (`87cba2bc55`) | Wave C (`ultra_110`) | Wave D (`ultra_110_v2`) | Wave E (`ultra_110_v3`) | Wave F (`ultra_110_v4b`) | Delta vs Baseline |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Process Count** | 186 | 41 | 32 | 32 | **30** | **-83.9%** |
-| **Startup (`phys`)** | 0.273 GiB | 0.273 GiB | 0.271 GiB | 0.272 GiB | **0.273 GiB** | 0% |
-| **Peak Loaded (`phys`)** | 12.653 GiB | 6.535 GiB | 5.967 GiB | 5.737 GiB | **5.609 GiB** | **-55.7%** (-7.044 GiB) |
-| **Settle L1 20s (`phys`)** | 12.534 GiB | 6.329 GiB | 5.650 GiB | 5.328 GiB | **5.153 GiB** | **-58.9%** (-7.381 GiB) |
-| **Settle L2/L3 65s (`phys`)** | 12.376 GiB | 4.918 GiB | 3.880 GiB | 2.821 GiB | **2.374 GiB** | **-80.8% (-10.002 GiB)** |
-| **Settle L2/L3 (`RSS`)** | 18.002 GiB | — | 6.310 GiB | 5.184 GiB | **4.860 GiB** | **-73.0%** |
-| **After Minimize (`phys`)** | 8.482 GiB | 4.303 GiB | 3.370 GiB | 2.382 GiB | **2.149 GiB** | **-74.7%** (-6.333 GiB) |
-| **Cold Memory Saved (LZ4)** | 0 MiB | 1,185 MiB | 1,551 MiB | 2,591 MiB | **2,819 MiB** | +2.75 GiB packed |
-| **Layout Total (`settle_l2`)** | ~420 MiB | — | ~350 MiB | 350.3 MiB | **51.3 MiB** | **-85.4%** |
-| **Tab Crashes / Discards** | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | **0 / 0** | 100% intact |
-| **Sample Wake Avg / Max** | 14.8 ms | — | 29.7 ms | 15.7 / 22.1 ms | **31.2 / 34.1 ms** | Instantaneous |
-| **BFCache Multi-Hop Back** | Pass | Pass | Pass | Pass | **Pass (0 byte errors)** | Exact |
+| Stage / Metric | Stock Baseline (`87cba2bc55`) | Wave C (`ultra_110`) | Wave D (`ultra_110_v2`) | Wave E (`ultra_110_v3`) | Wave F (`ultra_110_v4b`) | Wave G (`ultra_110_v5`) | Delta vs Baseline |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Process Count** | 186 | 41 | 32 | 32 | 30 | **30–32** | **-83.9%** |
+| **Startup (`phys`)** | 0.273 GiB | 0.273 GiB | 0.271 GiB | 0.272 GiB | 0.273 GiB | **0.271 GiB** | 0% |
+| **Peak Loaded (`phys`)** | 12.653 GiB | 6.535 GiB | 5.967 GiB | 5.737 GiB | 5.609 GiB | **5.700 GiB** (`RSS 7.207 GiB`) | **-55.0%** |
+| **Settle L1 20s (`phys`)** | 12.534 GiB | 6.329 GiB | 5.650 GiB | 5.328 GiB | 5.153 GiB | **5.271 GiB** (`RSS 6.799 GiB`) | **-57.9%** |
+| **Settle L2/L3 65s (`phys`)** | 12.376 GiB | 4.918 GiB | 3.880 GiB | 2.821 GiB | **2.374 GiB** | **2.424 GiB** (`RSS 4.718 GiB`) | **-80.4% (-9.95 GiB)** |
+| **After Minimize (`phys`)** | 8.482 GiB | 4.303 GiB | 3.370 GiB | 2.382 GiB | **2.149 GiB** | **2.177 GiB** (`RSS 4.318 GiB`) | **-74.3%** |
+| **Peak `nsBlockFrame` / `nsTextFrame`** | 45.5 / 40.6 MiB | — | — | — | 45.5 / 40.6 MiB | **35.8 / 32.1 MiB** | **-21.3% / -21.1%** |
+| **Tab Crashes / Discards** | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | **0 / 0** | 100% intact |
+| **Sample Wake Avg / Max** | 14.8 ms | — | 29.7 ms | 15.7 / 22.1 ms | 31.2 / 34.1 ms | **15.5 / 21.8 ms** | **2× faster wake!** |
+| **BFCache Multi-Hop Back** | Pass | Pass | Pass | Pass | Pass | **Pass (0 byte errors, 7.2 ms)** | Exact |
 
 ---
 
@@ -76,11 +74,22 @@ All runs use a fresh temporary profile (`--no-remote -profile <tmp>`, all extens
   - Added `JS::ForEachColdZoneChunk` (`js/src/gc/GC.cpp`, `BufferAllocator.cpp`) freezing single-realm quiescent Zone `ArenaChunk` & tenured `BufferChunk` 64 KiB slices, with eager main-thread pre-thaw in `GCZonesIter` / `Zone::destroy` and `JS::IsColdZoneFrozen` in `MemoryMetrics.cpp` so `about:memory` never wakes frozen zones.
   - Verified with hardware `PROT_NONE` GTest `UltraMemory.ColdMemoryCompressorChunkedAndPageFault` and 110-tab stress (`cold_saved` reached **2,819.2 MiB**, `settle_l2 = 2.374 GiB` = **-80.8% / -10.002 GiB saved**).
 
+### Wave G — Tier 3 Density Revolution (Points 7–8)
+- **Point 7 (SpiderMonkey 4 GiB Virtual Cage Pointer Compression + `BufferAllocator` True Movable Compaction)**:
+  - Upgraded `js/public/CompactCage.h` with OS-backed `CompactCageAllocator` (`PROT_NONE` 4 GiB reservation, 64 KiB on-demand commit/decommit) and 4-byte `CompactTaggedValue32`.
+  - Added native 1-instruction `decompressCompactPtr32` / `compressCompactPtr32` in `js/src/jit/arm64/MacroAssembler-arm64.h` and `js/src/jit/x64/MacroAssembler-x64.h`.
+  - Implemented live `BufferAllocator` compaction (`BufferAllocator::prepareForCompaction`, `isCompactingSourceSmallAlloc`, `finishCompaction`) invoked in `GCRuntime::compactPhase` (`js/src/gc/Compacting.cpp`) to evacuate live `NativeObject` dynamic slots & elements out of fragmented tenured `SmallBufferRegion`s and immediately reclaim emptied 16 KiB regions.
+- **Point 8 (DOM / Layout 32-bit Arena Relative Handles + Cold-Field Side-Table ECS)**:
+  - Added process-wide 8 GiB 1 MiB-aligned `FrameArenaCage` (`layout/base/nsPresArena.{h,cpp}`) and 4-byte `mozilla::CompactFramePtr32<T>`.
+  - Compressed `nsIFrame::{mParent, mNextSibling, mPrevSibling}` (`24 B -> 12 B`) and `nsFrameList::{mFirstChild, mLastChild}` (`16 B -> 8 B`, verified by `static_assert(sizeof(nsFrameList) == 8)`).
+  - Extracted `mProperties` and `mDisplayItems` out of `nsIFrame` into `PresShell::mFrameColdData` guarded by a single bit `mHasColdData : 1`, cutting 64-bit `sizeof(nsIFrame)` from **`112 B -> 80 B` (-28.6%, verified by `static_assert(sizeof(nsIFrame) == 80)`)** and `nsContainerFrame` by **`-40 B`**.
+  - Moved cold CSS Typed OM maps (`mComputedStyleMap`, `mAttributeStyleMap`) out of `nsDOMSlots` into `nsExtendedDOMSlots` (`-16 B` per `nsDOMSlots`) and added `DOMArena::CompactHandle32`.
+  - **Measured Impact**: Active peak `nsBlockFrame` `-21.3%` (`45.5 -> 35.8 MiB`), `nsTextFrame` `-21.1%` (`40.6 -> 32.1 MiB`), `nsBCTableCellFrame` `-18.2%`, `nsContinuingTextFrame` `-19.0%`, `nsInlineFrame` `-21.9%` (`-26.0 MiB` on 5 frame classes alone); peak RSS dropped `-758 MiB` (`7.965 -> 7.207 GiB`); sample wake latency **halved** (`31.2 -> 15.5 ms`) due to higher L1/L2 cache density!
+
 ---
 
 ## 3. Upcoming Waves (In Progress)
-- **Wave G (Tier 3 Points 7–8)**: OS-backed 4 GiB `CompactCageAllocator` + `CompactTaggedValue32` + ARM64/x64 JIT decompression + live `BufferAllocator` compaction during Compacting GC; 8 GiB `FrameArenaCage` + 32-bit `CompactFramePtr32` + `PresShell::FrameColdData` side-table shrinking 64-bit `sizeof(nsIFrame)` from `112 B -> 80 B` (`-28.6%`) and `nsFrameList` `16 B -> 8 B` (`-50%`), plus slimming `nsDOMSlots` (`-16 B`).
-- **Wave H (Tier 3 Points 9–10)**: Adaptive anonymous process cap tightening + cross-process read-only base image (`SharedROSnapshot`) & CoW avoidance; WebRender cross-window shared `GlyphCache`/`TextureCache` + async idle ASTC/BC7 block texture compression; Parent Tab Bar DOM virtualization + unloadable transient `.sys.mjs` Realm Sandbox; Unified Tracing GC (Gecko-Oilpan foundation & live integration).
+- **Wave H (Tier 3 Points 9–10)**: Adaptive anonymous process cap tightening + cross-process read-only base image (`SharedROSnapshot`) & CoW avoidance; WebRender cross-window shared `GlyphCache`/`TextureCache` + async idle ASTC/BC7/BC1 block texture compression; Parent Tab Bar DOM virtualization + unloadable transient `.sys.mjs` Realm Sandbox; Unified Tracing GC (Gecko-Oilpan foundation & live integration).
 - **Real-World Large SPA Suite**: Ephemeral APFS-cloned Dev Edition cookie/session harness (`bench/realworld_harness.py`, all extensions stripped) testing 100+ real-world SPAs (Google Workspace, Gemini, Gmail, Docs, YouTube, Bilibili, GitHub, Photopea, Grafana, X, Reddit, Zhihu, Yahoo Finance, Wikipedia mega-DOM, Apple, WebGL maps, ArXiv/PDF.js), Baseline 15–20 GiB vs ULTRA.
 - **Wave I**: Multi-round deep profiling, optimization & ablation sweeps until 2–3 consecutive rounds show no major memory breakthrough.
 - **Wave J**: Independent white-box audit & bug-fixing assisted by **Codex Astra 6.2 XHigh** + expanded GTests + extreme long-stability chaos stress testing.

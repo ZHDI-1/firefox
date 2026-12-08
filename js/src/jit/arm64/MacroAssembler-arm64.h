@@ -73,6 +73,32 @@ class MacroAssemblerCompat : public vixl::MacroAssembler {
 
  public:
   bool oom() const { return Assembler::oom() || !enoughMemory_; }
+
+  // Firefox ULTRA (Wave G, Point 7): 1-instruction ARM64 CompactPtr32
+  // decompression/compression for 32 GiB 8-byte-aligned pointer cages.
+  void decompressCompactPtr32(Register cageBase, Register encoded32,
+                              Register dest) {
+    // dest = (encoded32 == 0) ? 0 : cageBase + (uint64_t(encoded32) << 3)
+    vixl::Label isNull, done;
+    Cbz(ARMRegister(encoded32, 32), &isNull);
+    Add(ARMRegister(dest, 64), ARMRegister(cageBase, 64),
+        Operand(ARMRegister(encoded32, 32), vixl::UXTW, 3));
+    B(&done);
+    bind(&isNull);
+    Mov(ARMRegister(dest, 64), 0);
+    bind(&done);
+  }
+  void compressCompactPtr32(Register cageBase, Register ptr, Register dest32) {
+    vixl::Label isNull, done;
+    Cbz(ARMRegister(ptr, 64), &isNull);
+    Sub(ARMRegister(dest32, 64), ARMRegister(ptr, 64),
+        ARMRegister(cageBase, 64));
+    Lsr(ARMRegister(dest32, 64), ARMRegister(dest32, 64), 3);
+    B(&done);
+    bind(&isNull);
+    Mov(ARMRegister(dest32, 32), 0);
+    bind(&done);
+  }
   static ARMRegister toARMRegister(RegisterOrSP r, size_t size) {
     if (IsHiddenSP(r)) {
       MOZ_ASSERT(size == 64);

@@ -2,12 +2,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+#include "mozilla/Atomics.h"
 #include "mozilla/Likely.h"
 #include "mozilla/ScopeExit.h"
 
+#include <algorithm>
 #include <bit>
 
 #include "gc/BufferAllocator-inl.h"
+#include "js/CompactCage.h"
 
 #ifdef XP_DARWIN
 #  include <mach/mach_init.h>
@@ -1898,6 +1901,229 @@ void BufferAllocator::forEachColdChunkPayload(JS::ColdBufferVisitor visitor,
   }
 }
 
+namespace {
+mozilla::Atomic<uint64_t, mozilla::Relaxed> sBufferCompactionsRun(0);
+mozilla::Atomic<uint64_t, mozilla::Relaxed> sBufferCompactionRelocs(0);
+mozilla::Atomic<uint64_t, mozilla::Relaxed> sBufferCompactionBytes(0);
+mozilla::Atomic<uint64_t, mozilla::Relaxed> sBufferCompactionEvacRegions(0);
+}  // namespace
+
+JS_PUBLIC_API JS::BufferCompactionStats JS::GetBufferCompactionStats() {
+  JS::BufferCompactionStats stats;
+  stats.mCompactionsRun = sBufferCompactionsRun;
+  stats.mBuffersRelocated = sBufferCompactionRelocs;
+  stats.mBytesRelocated = sBufferCompactionBytes;
+  stats.mSmallRegionsEvacuated = sBufferCompactionEvacRegions;
+  return stats;
+}
+
+bool BufferAllocator::prepareForCompaction() {
+  checkMainThread();
+  maybeMergeSweptData();
+  compactingSourceChunkBases_.clear();
+
+  if (majorState != State::NotCollecting ||
+      minorState != State::NotCollecting ||
+      !mixedChunksToSweep.ref().isEmpty() ||
+      !tenuredChunksToSweep.ref().isEmpty()) {
+    return false;
+  }
+
+  struct SparseRegion {
+    BufferChunk* chunk;
+    SmallBufferRegion* region;
+    size_t usedBytes;
+  };
+  Vector<SparseRegion, 32, SystemAllocPolicy> sparse;
+  constexpr size_t kUsableSmallBytes = SmallRegionSize - FirstSmallAllocOffset;
+  constexpr size_t kSparseThreshold = kUsableSmallBytes / 2;
+
+  auto scanChunk = [&](BufferChunk* chunk) {
+    if (!chunk || chunk->hasNurseryOwnedAllocs ||
+        chunk->allocatedDuringCollection) {
+      return;
+    }
+    for (auto rIter = chunk->smallRegionIter(); !rIter.done(); rIter.next()) {
+      SmallBufferRegion* region = rIter.get();
+      if (region->hasNurseryOwnedAllocs()) {
+        continue;
+      }
+      size_t used = 0;
+      for (auto aIter = region->allocIter(); !aIter.done(); aIter.next()) {
+        used += region->allocBytes(aIter.get());
+      }
+      if (used > 0 && used < kSparseThreshold && sparse.length() < 512) {
+        (void)sparse.append(SparseRegion{chunk, region, used});
+      }
+    }
+  };
+
+  for (auto* chunk : currentTenuredChunks.ref()) {
+    scanChunk(chunk);
+  }
+  for (auto chunk = availableChunks.ref().chunkIter(); !chunk.done();
+       chunk.next()) {
+    scanChunk(chunk);
+  }
+
+  if (sparse.length() < 2) {
+    return false;
+  }
+
+  std::sort(sparse.begin(), sparse.end(),
+            [](const SparseRegion& a, const SparseRegion& b) {
+              return a.usedBytes < b.usedBytes;
+            });
+
+  size_t numToEvacuate = sparse.length() / 2;
+  size_t markedCount = 0;
+
+  for (size_t i = 0; i < numToEvacuate; ++i) {
+    BufferChunk* chunk = sparse[i].chunk;
+    SmallBufferRegion* region = sparse[i].region;
+    if (!canModifyAllocations(chunk)) {
+      continue;
+    }
+    ChunkLists* avail = getChunkAvailableLists(chunk);
+    size_t oldSizeClass =
+        avail ? chunk->sizeClassForAvailableLists() : SIZE_MAX;
+    FreeLists* freeLists = getChunkFreeLists(chunk);
+
+    if (freeLists) {
+      uintptr_t rBase = uintptr_t(region);
+      size_t prevEnd = FirstSmallAllocOffset;
+      auto removeGap = [&](size_t gapStart, size_t gapEnd) {
+        size_t gapBytes = gapEnd - gapStart;
+        if (gapBytes >= MinFreeRegionSize) {
+          FreeRegion* fr = FreeRegion::fromEndAddr(rBase + gapEnd);
+          MOZ_ASSERT(fr->startAddr == rBase + gapStart);
+          size_t sc = SizeClassForFreeRegion(fr->size(), SizeKind::Small);
+          freeLists->remove(sc, fr);
+        }
+      };
+      for (auto aIter = region->allocIter(); !aIter.done(); aIter.next()) {
+        size_t aOff = aIter.getOffset();
+        removeGap(prevEnd, aOff);
+        prevEnd = aOff + region->allocBytes(aIter.get());
+      }
+      removeGap(prevEnd, SmallRegionSize);
+    }
+
+    region->isCompactingSource = true;
+    ++markedCount;
+
+    uintptr_t cBase = uintptr_t(chunk);
+    bool seen = false;
+    for (uintptr_t b : compactingSourceChunkBases_) {
+      if (b == cBase) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) {
+      (void)compactingSourceChunkBases_.append(cBase);
+    }
+
+    if (avail) {
+      maybeUpdateAvailableLists(avail, chunk, oldSizeClass);
+    }
+  }
+
+  if (markedCount == 0) {
+    compactingSourceChunkBases_.clear();
+    return false;
+  }
+
+  ++sBufferCompactionsRun;
+  return true;
+}
+
+bool BufferAllocator::isCompactingSourceSmallAlloc(const void* alloc) const {
+  if (!alloc || compactingSourceChunkBases_.empty() ||
+      IsLargeAlloc(const_cast<void*>(alloc))) {
+    return false;
+  }
+  uintptr_t cBase = uintptr_t(alloc) & ~ChunkMask;
+  bool inSourceChunk = false;
+  for (uintptr_t b : compactingSourceChunkBases_) {
+    if (b == cBase) {
+      inSourceChunk = true;
+      break;
+    }
+  }
+  if (!inSourceChunk) {
+    return false;
+  }
+  auto* chunk = reinterpret_cast<BufferChunk*>(cBase);
+  if (!chunk->isSmallBufferRegion(alloc)) {
+    return false;
+  }
+  SmallBufferRegion* region =
+      SmallBufferRegion::from(const_cast<void*>(alloc));
+  return region->isCompactingSource;
+}
+
+void BufferAllocator::recordCompactedBuffer(size_t bytes) {
+  ++sBufferCompactionRelocs;
+  sBufferCompactionBytes += bytes;
+}
+
+void BufferAllocator::finishCompaction() {
+  checkMainThread();
+  if (compactingSourceChunkBases_.empty()) {
+    return;
+  }
+
+  for (uintptr_t cBase : compactingSourceChunkBases_) {
+    auto* chunk = reinterpret_cast<BufferChunk*>(cBase);
+    Vector<SmallBufferRegion*, 16, SystemAllocPolicy> regions;
+    for (auto rIter = chunk->smallRegionIter(); !rIter.done(); rIter.next()) {
+      if (rIter->isCompactingSource) {
+        (void)regions.append(rIter.get());
+      }
+    }
+
+    for (SmallBufferRegion* region : regions) {
+      region->isCompactingSource = false;
+
+      if (region->allocStartBitmap.ref().IsEmpty()) {
+        chunk->setSmallBufferRegion(region, false);
+        freeMedium(region);
+        ++sBufferCompactionEvacRegions;
+        continue;
+      }
+
+      ChunkLists* avail = getChunkAvailableLists(chunk);
+      size_t oldSizeClass =
+          avail ? chunk->sizeClassForAvailableLists() : SIZE_MAX;
+      FreeLists* freeLists = getChunkFreeLists(chunk);
+      if (freeLists) {
+        uintptr_t rBase = uintptr_t(region);
+        size_t prevEnd = FirstSmallAllocOffset;
+        auto reattachGap = [&](size_t gapStart, size_t gapEnd) {
+          size_t gapBytes = gapEnd - gapStart;
+          if (gapBytes >= MinFreeRegionSize) {
+            FreeRegion* fr = FreeRegion::fromEndAddr(rBase + gapEnd);
+            MOZ_ASSERT(fr->startAddr == rBase + gapStart);
+            freeLists->pushFront(fr, SizeKind::Small);
+          }
+        };
+        for (auto aIter = region->allocIter(); !aIter.done(); aIter.next()) {
+          size_t aOff = aIter.getOffset();
+          reattachGap(prevEnd, aOff);
+          prevEnd = aOff + region->allocBytes(aIter.get());
+        }
+        reattachGap(prevEnd, SmallRegionSize);
+      }
+      if (avail) {
+        maybeUpdateAvailableLists(avail, chunk, oldSizeClass);
+      }
+    }
+  }
+
+  compactingSourceChunkBases_.clear();
+}
+
 bool BufferChunk::isPointerWithinAllocation(void* ptr) const {
   uintptr_t offset = uintptr_t(ptr) - uintptr_t(this);
   if (offset >= ChunkSize || offset < FirstMediumAllocOffset) {
@@ -3198,7 +3424,8 @@ void BufferAllocator::freeSmall(void* alloc) {
     oldChunkSizeClass = chunk->sizeClassForAvailableLists();
   }
 
-  FreeLists* freeLists = getChunkFreeLists(chunk);
+  FreeLists* freeLists =
+      smallRegion->isCompactingSource ? nullptr : getChunkFreeLists(chunk);
 
   uintptr_t regionBase = uintptr_t(smallRegion);
   uintptr_t startOffset = uintptr_t(alloc) - regionBase;

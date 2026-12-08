@@ -174,12 +174,10 @@ nsIFrame* nsILineIterator::LineInfo::GetLastFrameOnLine() const {
 }
 
 #ifdef HAVE_64BIT_BUILD
-#  ifdef DEBUG
-// The DEBUG-only bitfield spills into a third byte, growing the frame by 8.
-static_assert(sizeof(nsIFrame) == 120, "nsIFrame should remain small");
-#  else
-static_assert(sizeof(nsIFrame) == 112, "nsIFrame should remain small");
-#  endif
+// Firefox ULTRA (Wave G, Point 8): With 32-bit FrameArenaCage handles and
+// PresShell sparse cold side-table for FrameProperties/DisplayItems, 64-bit
+// nsIFrame shrinks from 112 B (120 B DEBUG) down to 80 B (-28.6% / -32 B)!
+static_assert(sizeof(nsIFrame) == 80, "nsIFrame should remain small");
 #else
 static_assert(sizeof(void*) == 4, "Odd build config?");
 // FIXME(emilio): Investigate why win32 and android-arm32 have bigger sizes (80)
@@ -1086,6 +1084,10 @@ void nsIFrame::Destroy(DestroyContext& aContext) {
   // Remove all properties attached to the frame, to ensure any property
   // destructors that need the frame pointer are handled properly.
   RemoveAllProperties();
+  if (mHasColdData) {
+    ps->RemoveFrameColdData(this);
+    mHasColdData = false;
+  }
 
   // Must retrieve the object ID before calling destructors, so the
   // vtable is still valid.
@@ -1173,9 +1175,89 @@ static void AddAndRemoveImageAssociations(
   });
 }
 
+static nsIFrame::DisplayItemArray sEmptyFrameDisplayItems;
+
+const mozilla::FrameProperties* nsIFrame::GetColdPropertiesSlow() const {
+  mozilla::PresShell* ps = PresShell();
+  if (!ps) {
+    return nullptr;
+  }
+  auto* cold = ps->GetFrameColdData(this);
+  return cold ? &cold->mProperties : nullptr;
+}
+
+mozilla::FrameProperties* nsIFrame::GetColdPropertiesMutableSlow() {
+  mozilla::PresShell* ps = PresShell();
+  if (!ps) {
+    return nullptr;
+  }
+  auto* cold = ps->GetFrameColdData(this);
+  return cold ? &cold->mProperties : nullptr;
+}
+
+mozilla::FrameProperties& nsIFrame::EnsureColdPropertiesSlow() {
+  mHasColdData = true;
+  return PresShell()->EnsureFrameColdData(this).mProperties;
+}
+
+void nsIFrame::MaybeReleaseColdDataSlow() {
+  if (!mHasColdData) {
+    return;
+  }
+  mozilla::PresShell* ps = PresShell();
+  if (!ps) {
+    mHasColdData = false;
+    return;
+  }
+  if (auto* cold = ps->GetFrameColdData(this)) {
+    if (cold->mProperties.IsEmpty() && cold->mDisplayItems.IsEmpty()) {
+      ps->RemoveFrameColdData(this);
+      mHasColdData = false;
+    }
+  } else {
+    mHasColdData = false;
+  }
+}
+
+void nsIFrame::RemoveAllProperties() {
+  if (!mHasColdData) {
+    return;
+  }
+  if (mozilla::FrameProperties* props = GetColdPropertiesMutableSlow()) {
+    props->RemoveAll(this);
+  }
+  MaybeReleaseColdDataSlow();
+}
+
+nsIFrame::DisplayItemArray& nsIFrame::DisplayItems() {
+  if (!mHasColdData) {
+    return sEmptyFrameDisplayItems;
+  }
+  mozilla::PresShell* ps = PresShell();
+  if (!ps) {
+    return sEmptyFrameDisplayItems;
+  }
+  auto* cold = ps->GetFrameColdData(this);
+  return cold ? cold->mDisplayItems : sEmptyFrameDisplayItems;
+}
+
+const nsIFrame::DisplayItemArray& nsIFrame::DisplayItems() const {
+  if (!mHasColdData) {
+    return sEmptyFrameDisplayItems;
+  }
+  mozilla::PresShell* ps = PresShell();
+  if (!ps) {
+    return sEmptyFrameDisplayItems;
+  }
+  auto* cold = ps->GetFrameColdData(this);
+  return cold ? cold->mDisplayItems : sEmptyFrameDisplayItems;
+}
+
 void nsIFrame::AddDisplayItem(nsDisplayItem* aItem) {
-  MOZ_DIAGNOSTIC_ASSERT(!mDisplayItems.Contains(aItem));
-  mDisplayItems.AppendElement(aItem);
+  mHasColdData = true;
+  auto& items = PresShell()->EnsureFrameColdData(this).mDisplayItems;
+  MOZ_DIAGNOSTIC_ASSERT(!items.Contains(aItem));
+  items.AppendElement(aItem);
 #ifdef ACCESSIBILITY
   if (nsAccessibilityService* accService = GetAccService()) {
     accService->NotifyOfPossibleBoundsChange(PresShell(), mContent);
@@ -1184,17 +1266,33 @@ void nsIFrame::AddDisplayItem(nsDisplayItem* aItem) {
 }
 
 bool nsIFrame::RemoveDisplayItem(nsDisplayItem* aItem) {
-  return mDisplayItems.RemoveElement(aItem);
+  if (!mHasColdData) {
+    return false;
+  }
+  mozilla::PresShell* ps = PresShell();
+  auto* cold = ps ? ps->GetFrameColdData(this) : nullptr;
+  if (!cold) {
+    return false;
+  }
+  bool removed = cold->mDisplayItems.RemoveElement(aItem);
+  if (removed && cold->mDisplayItems.IsEmpty() && cold->mProperties.IsEmpty()) {
+    ps->RemoveFrameColdData(this);
+    mHasColdData = false;
+  }
+  return removed;
 }
 
-bool nsIFrame::HasDisplayItems() { return !mDisplayItems.IsEmpty(); }
+bool nsIFrame::HasDisplayItems() { return !DisplayItems().IsEmpty(); }
 
 bool nsIFrame::HasDisplayItem(nsDisplayItem* aItem) {
-  return mDisplayItems.Contains(aItem);
+  return mHasColdData && DisplayItems().Contains(aItem);
 }
 
 bool nsIFrame::HasDisplayItem(uint32_t aKey) {
-  for (nsDisplayItem* i : mDisplayItems) {
+  if (!mHasColdData) {
+    return false;
+  }
+  for (nsDisplayItem* i : DisplayItems()) {
     if (i->GetPerFrameKey() == aKey) {
       return true;
     }
@@ -1266,7 +1364,14 @@ void nsIFrame::RemoveDisplayItemDataForDeletion() {
     i->RemoveFrame(this);
   }
 
-  DisplayItems().Clear();
+  if (mHasColdData) {
+    if (mozilla::PresShell* ps = PresShell()) {
+      if (auto* cold = ps->GetFrameColdData(this)) {
+        cold->mDisplayItems.Clear();
+      }
+    }
+    MaybeReleaseColdDataSlow();
+  }
 
   nsAutoString name;
 #ifdef DEBUG_FRAME_DUMP
@@ -12537,8 +12642,10 @@ bool nsIFrame::HasCSSTransitions() {
 }
 
 void nsIFrame::AddSizeOfExcludingThisForTree(nsWindowSizes& aSizes) const {
-  aSizes.mLayoutFramePropertiesSize +=
-      mProperties.SizeOfExcludingThis(aSizes.mState.mMallocSizeOf);
+  if (const mozilla::FrameProperties* props = GetColdProperties()) {
+    aSizes.mLayoutFramePropertiesSize +=
+        props->SizeOfExcludingThis(aSizes.mState.mMallocSizeOf);
+  }
 
   // We don't do this for Gecko because this stuff is stored in the nsPresArena
   // and so measured elsewhere.

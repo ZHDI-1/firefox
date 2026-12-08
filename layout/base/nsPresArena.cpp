@@ -23,6 +23,7 @@
 #include "mozilla/Poison.h"
 #include "mozilla/Services.h"
 #include "mozilla/Span.h"
+#include "mozilla/StaticMutex.h"
 #include "mozilla/StaticPtr.h"
 #include "mozilla/TaggedAnonymousMemory.h"
 #include "mozilla/mozalloc.h"
@@ -119,6 +120,10 @@ AutoPresArenaAffinity::AutoPresArenaAffinity(uint32_t aTag)
 
 AutoPresArenaAffinity::~AutoPresArenaAffinity() { sCurrentTag = mPrevTag; }
 
+#ifdef HAVE_64BIT_BUILD
+uintptr_t gFrameArenaCageBase = 0;
+#endif
+
 }  // namespace mozilla
 
 namespace mozilla::detail {
@@ -160,7 +165,7 @@ struct PresArenaSlabMetadata {
 
 using SlabMetadata = mozilla::detail::PresArenaSlabMetadata;
 
-static char* MapPages(size_t aSize) {
+[[maybe_unused]] static char* MapPages(size_t aSize) {
 #ifdef XP_WIN
   void* base = VirtualAlloc(nullptr, aSize, MEM_RESERVE, PAGE_NOACCESS);
   if (!base) {
@@ -183,24 +188,118 @@ static void UnmapPages(void* aBase, size_t aSize) {
 #endif
 }
 
+static void DecommitPages(void* aPtr, size_t aSize);
+
+#ifdef HAVE_64BIT_BUILD
+// Firefox ULTRA (Wave G, Point 8): Process-wide 8 GiB 1 MiB-aligned virtual
+// address cage for all PresArenaSuperblocks (zero physical RAM until a 1 MiB
+// slot is claimed and committed).
+static constexpr size_t kFrameCageSuperblockCount = 8192;  // 8 GiB
+static constexpr size_t kFrameCageBytes =
+    kFrameCageSuperblockCount * kSuperblockSize;
+static StaticMutex sFrameCageMutex;
+static uint64_t sFrameCageBitmap[kFrameCageSuperblockCount / 64] = {};
+
+static void EnsureFrameArenaCageLocked() {
+  if (gFrameArenaCageBase) {
+    return;
+  }
+  const size_t totalReserve = kFrameCageBytes + kSuperblockSize;
+#  ifdef XP_WIN
+  for (;;) {
+    void* raw = VirtualAlloc(nullptr, totalReserve, MEM_RESERVE, PAGE_NOACCESS);
+    if (!raw) {
+      NS_ABORT_OOM(totalReserve);
+    }
+    uintptr_t aligned = (uintptr_t(raw) + kSuperblockSize - 1) &
+                        ~(kSuperblockSize - 1);
+    VirtualFree(raw, 0, MEM_RELEASE);
+    void* res = VirtualAlloc(reinterpret_cast<void*>(aligned), kFrameCageBytes,
+                             MEM_RESERVE, PAGE_NOACCESS);
+    if (res) {
+      gFrameArenaCageBase = reinterpret_cast<uintptr_t>(res);
+      return;
+    }
+    if (GetLastError() != ERROR_INVALID_ADDRESS) {
+      NS_ABORT_OOM(kFrameCageBytes);
+    }
+  }
+#  else
+  void* raw = MozTaggedAnonymousMmap(nullptr, totalReserve, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANON, -1, 0,
+                                     "pres-arena-cage");
+  if (raw == MAP_FAILED) {
+    NS_ABORT_OOM(totalReserve);
+  }
+  uintptr_t rawAddr = uintptr_t(raw);
+  uintptr_t aligned =
+      (rawAddr + kSuperblockSize - 1) & ~(kSuperblockSize - 1);
+  size_t prefix = aligned - rawAddr;
+  if (prefix) {
+    UnmapPages(raw, prefix);
+  }
+  size_t suffix = totalReserve - prefix - kFrameCageBytes;
+  if (suffix) {
+    UnmapPages(reinterpret_cast<void*>(aligned + kFrameCageBytes), suffix);
+  }
+  gFrameArenaCageBase = aligned;
+#  endif
+}
+
+static void* MapSuperblock() {
+  size_t slotIdx = SIZE_MAX;
+  {
+    StaticMutexAutoLock lock(sFrameCageMutex);
+    EnsureFrameArenaCageLocked();
+    for (size_t w = 0; w < std::size(sFrameCageBitmap); ++w) {
+      uint64_t inv = ~sFrameCageBitmap[w];
+      if (inv) {
+        size_t bit = std::countr_zero(inv);
+        sFrameCageBitmap[w] |= (uint64_t(1) << bit);
+        slotIdx = w * 64 + bit;
+        break;
+      }
+    }
+  }
+  if (slotIdx == SIZE_MAX) {
+    NS_ABORT_OOM(kSuperblockSize);
+  }
+  char* slot =
+      reinterpret_cast<char*>(gFrameArenaCageBase + slotIdx * kSuperblockSize);
+#  ifndef XP_WIN
+  if (mprotect(slot, kSuperblockSize, PROT_READ | PROT_WRITE) != 0) {
+    NS_ABORT_OOM(kSuperblockSize);
+  }
+#  endif
+  return slot;
+}
+
+static void UnmapSuperblock(void* aSb) {
+  uintptr_t addr = uintptr_t(aSb);
+  MOZ_RELEASE_ASSERT(gFrameArenaCageBase != 0 && addr >= gFrameArenaCageBase &&
+                     addr < gFrameArenaCageBase + kFrameCageBytes);
+  size_t slotIdx = (addr - gFrameArenaCageBase) / kSuperblockSize;
+#  ifdef XP_WIN
+  MOZ_RELEASE_ASSERT(VirtualFree(aSb, kSuperblockSize, MEM_DECOMMIT));
+#  else
+  DecommitPages(aSb, kSuperblockSize);
+  MOZ_RELEASE_ASSERT(mprotect(aSb, kSuperblockSize, PROT_NONE) == 0);
+#  endif
+  StaticMutexAutoLock lock(sFrameCageMutex);
+  sFrameCageBitmap[slotIdx / 64] &= ~(uint64_t(1) << (slotIdx % 64));
+}
+#else
 static void* MapSuperblock() {
   // First we try to map a single super-block. If that is aligned, we're done.
   char* base = MapPages(kSuperblockSize);
   if (uintptr_t(base) % kSuperblockSize == 0) {
     return base;
   }
-  // If not, we need to find a contiguous address range that works for us. So we
-  // try with 2 * kSuperblockSize, which guarantees that, then get the address
-  // we want, and reserve it explicitly. Note that Windows can only release a
-  // whole reservation, so we need to retry if another thread takes the aligned
-  // range before we can reserve it.
   UnmapPages(base, kSuperblockSize);
-
-  // This is the address we're going to use from the 2 * kSuperblockSize range.
   auto alignedAddress = [](char* aBase) {
     return aBase + (-uintptr_t(aBase) % kSuperblockSize);
   };
-#ifdef XP_WIN
+#  ifdef XP_WIN
   for (;;) {
     base = MapPages(2 * kSuperblockSize);
     char* aligned = alignedAddress(base);
@@ -212,19 +311,20 @@ static void* MapSuperblock() {
       NS_ABORT_OOM(kSuperblockSize);
     }
   }
-#else
+#  else
   base = MapPages(2 * kSuperblockSize);
   char* aligned = alignedAddress(base);
-  // Now unmap the (up to) two regions of memory we don't care about, the prefix
-  // [base, aligned), and the suffix (aligned + kSuperblockSize, end].
   size_t prefix = aligned - base;
   if (prefix) {
     UnmapPages(base, prefix);
   }
   UnmapPages(aligned + kSuperblockSize, kSuperblockSize - prefix);
   return aligned;
-#endif
+#  endif
 }
+
+static void UnmapSuperblock(void* aSb) { UnmapPages(aSb, kSuperblockSize); }
+#endif
 
 static void CommitPages(void* aPtr, size_t aSize) {
 #ifdef XP_WIN
@@ -249,7 +349,7 @@ struct PresArenaSuperblock {
   static void Destroy(PresArenaSuperblock* aSb) {
     MOZ_MAKE_MEM_UNDEFINED(aSb, kSuperblockSize);
     aSb->~PresArenaSuperblock();
-    UnmapPages(aSb, kSuperblockSize);
+    UnmapSuperblock(aSb);
   }
 
   static PresArenaSuperblock* For(const void* aPtr) {

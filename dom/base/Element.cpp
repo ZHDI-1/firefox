@@ -6834,7 +6834,7 @@ void Element::GetHTML(const GetHTMLOptions& aOptions, nsAString& aResult) {
 }
 
 StylePropertyMapReadOnly* Element::ComputedStyleMap() {
-  nsDOMSlots* slots = DOMSlots();
+  nsExtendedDOMSlots* slots = ExtendedDOMSlots();
 
   if (!slots->mComputedStyleMap) {
     slots->mComputedStyleMap = MakeRefPtr<StylePropertyMapReadOnly>(this);

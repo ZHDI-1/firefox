@@ -261,10 +261,11 @@ void nsContainerFrame::Destroy(DestroyContext& aContext) {
 #endif
   }
 
-  if (MOZ_UNLIKELY(!mProperties.IsEmpty())) {
+  if (const mozilla::FrameProperties* props = GetColdProperties();
+      MOZ_UNLIKELY(props && !props->IsEmpty())) {
     using T = mozilla::FrameProperties::UntypedDescriptor;
     bool hasO = false, hasOC = false, hasEOC = false;
-    mProperties.ForEach([&](const T& aProp, uint64_t) {
+    props->ForEach([&](const T& aProp, uint64_t) {
       if (aProp == OverflowProperty()) {
         hasO = true;
       } else if (aProp == OverflowContainersProperty()) {
@@ -326,26 +327,28 @@ void nsContainerFrame::GetChildLists(nsTArray<ChildList>* aLists) const {
   mFrames.AppendIfNonempty(aLists, FrameChildListID::Principal);
 
   using T = mozilla::FrameProperties::UntypedDescriptor;
-  mProperties.ForEach([this, aLists](const T& aProp, uint64_t aValue) {
-    typedef const nsFrameList* L;
-    if (aProp == OverflowProperty()) {
-      reinterpret_cast<L>(aValue)->AppendIfNonempty(aLists,
-                                                    FrameChildListID::Overflow);
-    } else if (aProp == OverflowContainersProperty()) {
-      MOZ_ASSERT(CanContainOverflowContainers(),
-                 "found unexpected OverflowContainersProperty");
-      (void)this;  // silence clang -Wunused-lambda-capture in opt builds
-      reinterpret_cast<L>(aValue)->AppendIfNonempty(
-          aLists, FrameChildListID::OverflowContainers);
-    } else if (aProp == ExcessOverflowContainersProperty()) {
-      MOZ_ASSERT(CanContainOverflowContainers(),
-                 "found unexpected ExcessOverflowContainersProperty");
-      (void)this;  // silence clang -Wunused-lambda-capture in opt builds
-      reinterpret_cast<L>(aValue)->AppendIfNonempty(
-          aLists, FrameChildListID::ExcessOverflowContainers);
-    }
-    return true;
-  });
+  if (const mozilla::FrameProperties* props = GetColdProperties()) {
+    props->ForEach([this, aLists](const T& aProp, uint64_t aValue) {
+      typedef const nsFrameList* L;
+      if (aProp == OverflowProperty()) {
+        reinterpret_cast<L>(aValue)->AppendIfNonempty(
+            aLists, FrameChildListID::Overflow);
+      } else if (aProp == OverflowContainersProperty()) {
+        MOZ_ASSERT(CanContainOverflowContainers(),
+                   "found unexpected OverflowContainersProperty");
+        (void)this;  // silence clang -Wunused-lambda-capture in opt builds
+        reinterpret_cast<L>(aValue)->AppendIfNonempty(
+            aLists, FrameChildListID::OverflowContainers);
+      } else if (aProp == ExcessOverflowContainersProperty()) {
+        MOZ_ASSERT(CanContainOverflowContainers(),
+                   "found unexpected ExcessOverflowContainersProperty");
+        (void)this;  // silence clang -Wunused-lambda-capture in opt builds
+        reinterpret_cast<L>(aValue)->AppendIfNonempty(
+            aLists, FrameChildListID::ExcessOverflowContainers);
+      }
+      return true;
+    });
+  }
 
   nsSplittableFrame::GetChildLists(aLists);
 }

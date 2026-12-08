@@ -4,6 +4,7 @@
  */
 #ifndef DOM_Arena_h_
 #define DOM_Arena_h_
+#include "js/CompactCage.h"
 #include "mozilla/mozalloc_oom.h"  // for mozalloc_handle_oom
 #include "mozmemory.h"
 #include "nsISupportsImpl.h"
@@ -49,6 +50,11 @@ class DOMArena {
     }
     return ret;
   }
+
+  // Firefox ULTRA (Wave G, Point 8): 32-bit DOM cage relative handle alias
+  // for compact DOM side-tables and cage-backed node subgraphs.
+  template <typename T>
+  using CompactHandle32 = JS::CompactPtr32<T>;
 
  private:
   ~DOMArena() { moz_dispose_arena(mArenaId); }

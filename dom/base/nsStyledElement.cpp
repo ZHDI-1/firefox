@@ -129,7 +129,7 @@ nsDOMCSSDeclaration* nsStyledElement::Style() {
 }
 
 StylePropertyMap* nsStyledElement::AttributeStyleMap() {
-  nsDOMSlots* slots = DOMSlots();
+  nsExtendedDOMSlots* slots = ExtendedDOMSlots();
 
   if (!slots->mAttributeStyleMap) {
     slots->mAttributeStyleMap = MakeRefPtr<StylePropertyMap>(this);

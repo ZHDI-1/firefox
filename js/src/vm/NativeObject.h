@@ -1672,6 +1672,19 @@ class NativeObject : public JSObject {
 
   ObjectSlots* getSlotsHeader() const { return ObjectSlots::fromSlots(slots_); }
 
+  // Firefox ULTRA (Wave G, Point 7): Update dynamic slots/elements pointer
+  // after stop-the-world BufferAllocator compaction inside Compacting GC.
+  void setCompactedDynamicSlots(HeapSlot* newSlots) {
+    MOZ_ASSERT(hasDynamicSlots());
+    MOZ_ASSERT(newSlots);
+    slots_ = newSlots;
+  }
+  void setCompactedDynamicElements(HeapSlot* newElements) {
+    MOZ_ASSERT(hasDynamicElements());
+    MOZ_ASSERT(newElements);
+    elements_ = newElements;
+  }
+
   /* Elements accessors. */
 
   // The maximum size, in sizeof(Value), of the allocation used for an

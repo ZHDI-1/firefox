@@ -744,10 +744,10 @@ class nsIFrame : public nsQueryFrame {
       : mContent(nullptr),
         mComputedStyle(aStyle),
         mPresContext(aPresContext),
+        mState(NS_FRAME_FIRST_REFLOW | NS_FRAME_IS_DIRTY),
         mParent(nullptr),
         mNextSibling(nullptr),
         mPrevSibling(nullptr),
-        mState(NS_FRAME_FIRST_REFLOW | NS_FRAME_IS_DIRTY),
         mWritingMode(aStyle),
         mClass(aID),
         mMayHaveRoundedCorners(false),
@@ -768,7 +768,8 @@ class nsIFrame : public nsQueryFrame {
         mAllDescendantsAreInvisible(false),
         mHasBSizeChange(false),
         mHasPaddingChange(false),
-        mInScrollAnchorChain(false) {
+        mInScrollAnchorChain(false),
+        mHasColdData(false) {
     MOZ_ASSERT(mComputedStyle);
     MOZ_ASSERT(mPresContext);
     mozilla::PodZero(&mOverflow);
@@ -4657,12 +4658,28 @@ class nsIFrame : public nsQueryFrame {
   FrameProperties::PropertyType<T> GetProperty(
       FrameProperties::Descriptor<T> aProperty,
       bool* aFoundResult = nullptr) const {
-    return mProperties.Get(aProperty, aFoundResult);
+    if (!mHasColdData) {
+      if (aFoundResult) {
+        *aFoundResult = false;
+      }
+      return FrameProperties::EmptyValue<T>();
+    }
+    if (const FrameProperties* props = GetColdPropertiesSlow()) {
+      return props->Get(aProperty, aFoundResult);
+    }
+    if (aFoundResult) {
+      *aFoundResult = false;
+    }
+    return FrameProperties::EmptyValue<T>();
   }
 
   template <typename T>
   bool HasProperty(FrameProperties::Descriptor<T> aProperty) const {
-    return mProperties.Has(aProperty);
+    if (!mHasColdData) {
+      return false;
+    }
+    const FrameProperties* props = GetColdPropertiesSlow();
+    return props && props->Has(aProperty);
   }
 
   /**
@@ -4678,7 +4695,7 @@ class nsIFrame : public nsQueryFrame {
       MOZ_ASSERT(!HasProperty(aProperty),
                  "Shouldn't update an existing nsFrameList property!");
     }
-    mProperties.Set(aProperty, aValue, this);
+    EnsureColdPropertiesSlow().Set(aProperty, aValue, this);
   }
 
   // Unconditionally add a property; use ONLY if the descriptor is known
@@ -4686,7 +4703,7 @@ class nsIFrame : public nsQueryFrame {
   template <typename T>
   void AddProperty(FrameProperties::Descriptor<T> aProperty,
                    FrameProperties::PropertyType<T> aValue) {
-    mProperties.Add(aProperty, aValue);
+    EnsureColdPropertiesSlow().Add(aProperty, aValue);
   }
 
   /**
@@ -4699,12 +4716,40 @@ class nsIFrame : public nsQueryFrame {
   template <typename T>
   [[nodiscard]] FrameProperties::PropertyType<T> TakeProperty(
       FrameProperties::Descriptor<T> aProperty, bool* aFoundResult = nullptr) {
-    return mProperties.Take(aProperty, aFoundResult);
+    if (!mHasColdData) {
+      if (aFoundResult) {
+        *aFoundResult = false;
+      }
+      return FrameProperties::EmptyValue<T>();
+    }
+    FrameProperties* props = GetColdPropertiesMutableSlow();
+    if (!props) {
+      if (aFoundResult) {
+        *aFoundResult = false;
+      }
+      return FrameProperties::EmptyValue<T>();
+    }
+    auto res = props->Take(aProperty, aFoundResult);
+    if (props->IsEmpty()) {
+      MaybeReleaseColdDataSlow();
+    }
+    return res;
   }
 
   template <typename T>
   bool RemoveProperty(FrameProperties::Descriptor<T> aProperty) {
-    return mProperties.Remove(aProperty, this);
+    if (!mHasColdData) {
+      return false;
+    }
+    FrameProperties* props = GetColdPropertiesMutableSlow();
+    if (!props) {
+      return false;
+    }
+    bool removed = props->Remove(aProperty, this);
+    if (removed && props->IsEmpty()) {
+      MaybeReleaseColdDataSlow();
+    }
+    return removed;
   }
 
   /**
@@ -4769,7 +4814,11 @@ class nsIFrame : public nsQueryFrame {
     return storedValue;
   }
 
-  void RemoveAllProperties() { mProperties.RemoveAll(this); }
+  void RemoveAllProperties();
+
+  const FrameProperties* GetColdProperties() const {
+    return mHasColdData ? GetColdPropertiesSlow() : nullptr;
+  }
 
   // nsIFrames themselves are in the nsPresArena, and so are not measured here.
   // Instead, this measures heap-allocated things hanging off the nsIFrame, and
@@ -5282,8 +5331,8 @@ class nsIFrame : public nsQueryFrame {
         aStyleBSize, aAspectRatio, aFlags);
   }
 
-  DisplayItemArray& DisplayItems() { return mDisplayItems; }
-  const DisplayItemArray& DisplayItems() const { return mDisplayItems; }
+  DisplayItemArray& DisplayItems();
+  const DisplayItemArray& DisplayItems() const;
 
   void AddDisplayItem(nsDisplayItem* aItem);
   bool RemoveDisplayItem(nsDisplayItem* aItem);
@@ -5463,11 +5512,18 @@ class nsIFrame : public nsQueryFrame {
 
  private:
   nsPresContext* const mPresContext;
-  nsContainerFrame* mParent;
-  nsIFrame* mNextSibling;  // doubly-linked list of frames
-  nsIFrame* mPrevSibling;  // Do not touch outside SetNextSibling!
+  nsFrameState mState;
+  // Firefox ULTRA (Wave G, Point 8): 32-bit FrameArenaCage relative handles
+  // (12 B vs 24 B) packed directly alongside 4 B mOverflow, while rare
+  // FrameProperties & DisplayItemArray live in PresShell::mFrameColdData.
+  mozilla::CompactFramePtr32<nsContainerFrame> mParent;
+  mozilla::CompactFramePtr32<nsIFrame> mNextSibling;  // doubly-linked list
+  mozilla::CompactFramePtr32<nsIFrame> mPrevSibling;  // Do not touch outside SetNextSibling!
 
-  DisplayItemArray mDisplayItems;
+  const FrameProperties* GetColdPropertiesSlow() const;
+  FrameProperties* GetColdPropertiesMutableSlow();
+  FrameProperties& EnsureColdPropertiesSlow();
+  void MaybeReleaseColdDataSlow();
 
   void MarkAbsoluteFramesForDisplayList(nsDisplayListBuilder* aBuilder);
 
@@ -5479,15 +5535,6 @@ class nsIFrame : public nsQueryFrame {
 #endif
     AddStateBits(NS_FRAME_IN_REFLOW);
   }
-
- private:
-  nsFrameState mState;
-
- protected:
-  /**
-   * List of properties attached to the frame.
-   */
-  FrameProperties mProperties;
 
   // When there is no scrollable overflow area, and the ink overflow area only
   // slightly larger than mRect, the ink overflow area may be stored a set of
@@ -5640,6 +5687,12 @@ class nsIFrame : public nsQueryFrame {
    * True if we are or contain the scroll anchor for a scrollable frame.
    */
   bool mInScrollAnchorChain : 1;
+
+  /**
+   * True iff this frame currently has an entry in PresShell::mFrameColdData
+   * (non-empty FrameProperties or DisplayItemArray).
+   */
+  bool mHasColdData : 1;
 
  protected:
   // Helpers

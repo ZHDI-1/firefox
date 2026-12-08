@@ -143,6 +143,11 @@ class FrameProperties {
    */
   bool IsEmpty() const { return mProperties.IsEmpty(); }
 
+  template <typename T>
+  static PropertyType<T> EmptyValue() {
+    return ReinterpretHelper<T>::FromInternalValue(0);
+  }
+
   /**
    * Set a property value. This requires a linear search through
    * the properties of the frame. Any existing value for the property

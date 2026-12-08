@@ -245,12 +245,6 @@ void FragmentOrElement::nsDOMSlots::Traverse(
 
   NS_CYCLE_COLLECTION_NOTE_EDGE_NAME(aCb, "mSlots->mClassList");
   aCb.NoteXPCOMChild(mClassList.get());
-
-  NS_CYCLE_COLLECTION_NOTE_EDGE_NAME(aCb, "mSlots->mComputedStyleMap");
-  aCb.NoteXPCOMChild(mComputedStyleMap.get());
-
-  NS_CYCLE_COLLECTION_NOTE_EDGE_NAME(aCb, "mSlots->mAttributeStyleMap");
-  aCb.NoteXPCOMChild(mAttributeStyleMap.get());
 }
 
 void FragmentOrElement::nsDOMSlots::Unlink(nsINode& aNode) {
@@ -262,8 +256,6 @@ void FragmentOrElement::nsDOMSlots::Unlink(nsINode& aNode) {
   }
   mChildrenList = nullptr;
   mClassList = nullptr;
-  mComputedStyleMap = nullptr;
-  mAttributeStyleMap = nullptr;
 }
 
 size_t FragmentOrElement::nsDOMSlots::SizeOfIncludingThis(
@@ -285,14 +277,6 @@ size_t FragmentOrElement::nsDOMSlots::SizeOfIncludingThis(
 
   if (mChildrenList) {
     n += mChildrenList->SizeOfIncludingThis(aMallocSizeOf);
-  }
-
-  if (mComputedStyleMap) {
-    n += mComputedStyleMap->SizeOfIncludingThis(aMallocSizeOf);
-  }
-
-  if (mAttributeStyleMap) {
-    n += mAttributeStyleMap->SizeOfIncludingThis(aMallocSizeOf);
   }
 
   // Measurement of the following members may be added later if DMD finds it is
@@ -360,6 +344,8 @@ void FragmentOrElement::nsExtendedDOMSlots::UnlinkExtendedSlots(
   }
   mRadioGroupContainer = nullptr;
   mPart = nullptr;
+  mComputedStyleMap = nullptr;
+  mAttributeStyleMap = nullptr;
 }
 
 void FragmentOrElement::nsExtendedDOMSlots::TraverseExtendedSlots(
@@ -400,6 +386,12 @@ void FragmentOrElement::nsExtendedDOMSlots::TraverseExtendedSlots(
   }
   ImplCycleCollectionTraverse(aCb, mRadioGroupContainer,
                               "mExtendedSlots->mRadioGroupContainer");
+
+  NS_CYCLE_COLLECTION_NOTE_EDGE_NAME(aCb, "mExtendedSlots->mComputedStyleMap");
+  aCb.NoteXPCOMChild(mComputedStyleMap.get());
+
+  NS_CYCLE_COLLECTION_NOTE_EDGE_NAME(aCb, "mExtendedSlots->mAttributeStyleMap");
+  aCb.NoteXPCOMChild(mAttributeStyleMap.get());
 }
 
 size_t FragmentOrElement::nsExtendedDOMSlots::SizeOfExcludingThis(
@@ -432,6 +424,12 @@ size_t FragmentOrElement::nsExtendedDOMSlots::SizeOfExcludingThis(
         aMallocSizeOf);
     n += mARIAAttrData->mReferenceTargetObservers.ShallowSizeOfExcludingThis(
         aMallocSizeOf);
+  }
+  if (mComputedStyleMap) {
+    n += mComputedStyleMap->SizeOfIncludingThis(aMallocSizeOf);
+  }
+  if (mAttributeStyleMap) {
+    n += mAttributeStyleMap->SizeOfIncludingThis(aMallocSizeOf);
   }
 
   if (mSavedScrollState) {

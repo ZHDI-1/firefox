@@ -493,6 +493,15 @@ class BufferAllocator : public SlimLinkedListElement<BufferAllocator> {
   // of tenured BufferChunks for L3 cold-page freezing with PROT_NONE + on-demand
   // page-fault decompression.
   void forEachColdChunkPayload(JS::ColdBufferVisitor visitor, void* closure);
+
+  // Firefox ULTRA (Wave G, Point 7): Defragment sparse tenured
+  // SmallBufferRegions during Compacting GC by evacuating live NativeObject
+  // dynamic slots/elements into dense target regions and reclaiming emptied
+  // 16 KiB SmallBufferRegions back to their BufferChunks.
+  bool prepareForCompaction();
+  bool isCompactingSourceSmallAlloc(const void* alloc) const;
+  void recordCompactedBuffer(size_t bytes);
+  void finishCompaction();
   void clearChunkMarkBits(BufferChunk* chunk);
   void clearMarkBitsInStolenChunks();
 
@@ -683,6 +692,8 @@ class BufferAllocator : public SlimLinkedListElement<BufferAllocator> {
   friend void* TestAllocAligned(JS::Zone* zone, size_t bytes);
   friend size_t TestGetAllocSizeKind(void* alloc);
   friend bool TestGetAllocTenuredInMixedChunks(JS::Zone* zone);
+
+  Vector<uintptr_t, 8, SystemAllocPolicy> compactingSourceChunkBases_;
 
 #ifdef DEBUG
   void checkChunkListsGCStateNotInUse(ChunkLists& chunkLists,

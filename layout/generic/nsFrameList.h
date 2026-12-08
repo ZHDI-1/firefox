@@ -10,6 +10,7 @@
 #include "mozilla/EnumSet.h"
 #include "mozilla/FunctionTypeTraits.h"
 #include "nsDebug.h"
+#include "nsPresArena.h"
 #include "nsTArray.h"
 
 #if defined(DEBUG) || defined(MOZ_DUMP_PAINTING) || defined(MOZ_LAYOUT_DEBUGGER)
@@ -460,9 +461,12 @@ class nsFrameList {
    */
   static void UnhookFrameFromSiblings(nsIFrame* aFrame);
 
-  nsIFrame* mFirstChild;
-  nsIFrame* mLastChild;
+  mozilla::CompactFramePtr32<nsIFrame> mFirstChild;
+  mozilla::CompactFramePtr32<nsIFrame> mLastChild;
 };
+
+static_assert(sizeof(nsFrameList) == 8,
+              "nsFrameList must remain 8 bytes with CompactFramePtr32");
 
 namespace mozilla {
 

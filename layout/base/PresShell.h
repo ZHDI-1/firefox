@@ -10,6 +10,7 @@
 #include <stdio.h>  // for FILE definition
 
 #include "DepthOrderedFrameList.h"
+#include "FrameProperties.h"
 #include "LayoutConstants.h"
 #include "TouchManager.h"
 #include "Units.h"
@@ -20,6 +21,7 @@
 #include "mozilla/MemoryReporting.h"
 #include "mozilla/PresShellForwards.h"
 #include "mozilla/ScrollTypes.h"
+#include "mozilla/SmallPointerArray.h"
 #include "mozilla/StaticPtr.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/WeakPtr.h"
@@ -882,6 +884,18 @@ class PresShell final : public nsStubDocumentObserver,
   void HibernateFrameTree();
   void RestoreHibernatedFrameTree();
   bool IsFrameTreeHibernated() const { return mFrameTreeHibernated; }
+
+  // Firefox ULTRA (Wave G, Point 8): Sparse ECS side-table holding cold
+  // FrameProperties and DisplayItemArray outside nsIFrame (saves 16 B per
+  // nsIFrame, guarded by a 1-bit mHasColdData fast-path flag on nsIFrame).
+  struct FrameColdData {
+    FrameProperties mProperties;
+    SmallPointerArray<nsDisplayItem> mDisplayItems;
+  };
+  FrameColdData* GetFrameColdData(const nsIFrame* aFrame) const;
+  FrameColdData& EnsureFrameColdData(const nsIFrame* aFrame);
+  void ReleaseFrameColdDataIfEmpty(const nsIFrame* aFrame);
+  void RemoveFrameColdData(const nsIFrame* aFrame);
 
   /**
    * Restarts refresh drivers in this presentation and in the
@@ -3553,6 +3567,8 @@ class PresShell final : public nsStubDocumentObserver,
   bool mPendingRestoreHibernatedScroll : 1;
   nsPoint mHibernatedRootScrollPos;
   nsCOMPtr<nsILayoutHistoryState> mHibernationHistoryState;
+  nsTHashMap<nsPtrHashKey<const nsIFrame>, UniquePtr<FrameColdData>>
+      mFrameColdData;
 
   // The last TimeStamp when the keyup event did not exit fullscreen because it
   // was consumed.

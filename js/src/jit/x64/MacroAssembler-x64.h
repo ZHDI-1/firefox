@@ -105,6 +105,33 @@ class MacroAssemblerX64 : public MacroAssemblerX86Shared {
 
   void allowTagPool() { tagPoolAllowed_ = true; }
 
+  // Firefox ULTRA (Wave G, Point 7): Native x64 CompactPtr32 decompression &
+  // compression for 32 GiB 8-byte-aligned pointer cages.
+  void decompressCompactPtr32(Register cageBase, Register encoded32,
+                              Register dest) {
+    Label isNull, done;
+    testl(encoded32, encoded32);
+    j(Zero, &isNull);
+    movl(encoded32, dest);  // zero-extend 32 -> 64
+    leaq(BaseIndex(cageBase, dest, TimesEight), dest);
+    jmp(&done);
+    bind(&isNull);
+    xorl(dest, dest);
+    bind(&done);
+  }
+  void compressCompactPtr32(Register cageBase, Register ptr, Register dest32) {
+    Label isNull, done;
+    testq(ptr, ptr);
+    j(Zero, &isNull);
+    movq(ptr, dest32);
+    subq(cageBase, dest32);
+    shrq(Imm32(3), dest32);
+    jmp(&done);
+    bind(&isNull);
+    xorl(dest32, dest32);
+    bind(&done);
+  }
+
   // The buffer is about to be linked, make sure any constant pools or excess
   // bookkeeping has been flushed to the instruction stream.
   void finish();

@@ -62,6 +62,65 @@ void GCRuntime::beginCompactPhase() {
 #endif
 }
 
+static void CompactZoneBuffers(Zone* zone) {
+  if (zone->isAtomsZone() || zone->isSystemZone()) {
+    return;
+  }
+  if (!zone->bufferAllocator.prepareForCompaction()) {
+    return;
+  }
+
+  JS::AutoSuppressGCAnalysis nogc;
+  for (auto kind : AllAllocKinds()) {
+    if (!IsObjectAllocKind(kind)) {
+      continue;
+    }
+    for (ArenaIter arena(zone, kind); !arena.done(); arena.next()) {
+      for (ArenaCellIterUnderGC cell(arena); !cell.done(); cell.next()) {
+        JSObject* obj = static_cast<JSObject*>(static_cast<Cell*>(cell.get()));
+        if (!obj->is<NativeObject>()) {
+          continue;
+        }
+        NativeObject* nobj = &obj->as<NativeObject>();
+
+        if (nobj->hasDynamicSlots()) {
+          ObjectSlots* oldSlots = nobj->getSlotsHeader();
+          if (zone->bufferAllocator.isCompactingSourceSmallAlloc(oldSlots)) {
+            size_t bytes = zone->bufferAllocator.getAllocSize(oldSlots);
+            if (void* newSlots = zone->bufferAllocator.alloc(
+                    bytes, /* nurseryOwned = */ false)) {
+              memcpy(newSlots, oldSlots, bytes);
+              nobj->setCompactedDynamicSlots(
+                  static_cast<ObjectSlots*>(newSlots)->slots());
+              zone->bufferAllocator.free(oldSlots);
+              zone->bufferAllocator.recordCompactedBuffer(bytes);
+            }
+          }
+        }
+
+        if (nobj->hasDynamicElements()) {
+          ObjectElements* oldEl = nobj->getElementsHeader();
+          if (!nobj->denseElementsAreFrozen() && !oldEl->isSharedMemory() &&
+              oldEl->numShiftedElements() == 0 &&
+              zone->bufferAllocator.isCompactingSourceSmallAlloc(oldEl)) {
+            size_t bytes = zone->bufferAllocator.getAllocSize(oldEl);
+            if (void* newEl = zone->bufferAllocator.alloc(
+                    bytes, /* nurseryOwned = */ false)) {
+              memcpy(newEl, oldEl, bytes);
+              nobj->setCompactedDynamicElements(
+                  static_cast<ObjectElements*>(newEl)->elements());
+              zone->bufferAllocator.free(oldEl);
+              zone->bufferAllocator.recordCompactedBuffer(bytes);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  zone->bufferAllocator.finishCompaction();
+}
+
 IncrementalProgress GCRuntime::compactPhase(SliceBudget& sliceBudget,
                                             AutoGCSession& session) {
   assertBackgroundSweepingFinished();
@@ -87,6 +146,10 @@ IncrementalProgress GCRuntime::compactPhase(SliceBudget& sliceBudget,
 
     MOZ_ASSERT(nursery().isEmpty());
     zone->changeGCState(this, Zone::Finished, Zone::Compact);
+
+    // Firefox ULTRA (Wave G, Point 7): Defragment sparse tenured
+    // SmallBufferRegions inside BufferAllocator before relocating arenas.
+    CompactZoneBuffers(zone);
 
     if (relocateArenas(zone, relocatedArenas, sliceBudget)) {
       updateZonePointersToRelocatedCells(zone);

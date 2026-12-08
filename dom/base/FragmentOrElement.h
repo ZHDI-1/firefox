@@ -331,6 +331,11 @@ class FragmentOrElement : public nsIContent {
     }
 
     UniquePtr<ARIAAttrElementsData> mARIAAttrData;
+
+    // Firefox ULTRA (Wave G, Point 8): Moved rarely-used CSS Typed OM maps
+    // out of hot nsDOMSlots into nsExtendedDOMSlots (saves 16 B per nsDOMSlots).
+    RefPtr<StylePropertyMapReadOnly> mComputedStyleMap;
+    RefPtr<StylePropertyMap> mAttributeStyleMap;
   };
 
   class nsDOMSlots : public nsIContent::nsContentSlots {
@@ -364,16 +369,6 @@ class FragmentOrElement : public nsIContent {
      * An object implementing the .classList property for this element.
      */
     RefPtr<nsDOMTokenList> mClassList;
-
-    /**
-     * An object implementing the .computedStyleMap() method for this element.
-     */
-    RefPtr<StylePropertyMapReadOnly> mComputedStyleMap;
-
-    /**
-     * An object implementing the .attributeStyleMap property for this element.
-     */
-    RefPtr<StylePropertyMap> mAttributeStyleMap;
   };
 
   /**

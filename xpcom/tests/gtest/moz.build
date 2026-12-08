@@ -76,6 +76,7 @@ UNIFIED_SOURCES += [
     "TestTimerThreadMonitor.cpp",
     "TestTimeStamp.cpp",
     "TestTokenizer.cpp",
+    "TestUltraMemory.cpp",
     "TestUTF.cpp",
     "TestVariant.cpp",
     "TestXPCOMThreadWrapper.cpp",

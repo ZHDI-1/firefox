@@ -296,8 +296,10 @@ impl PictureTextures {
         // Allow the picture cache pool to keep 25% of the current allocated tile count
         // as free textures to be reused. This ensures the allowed tile count is appropriate
         // based on current window size.
+        // Retain up to 10% (down from 25%) of currently allocated tile count as
+        // free pool textures to curb GPU/unified memory overhead.
         let free_texture_count = self.textures.len() - self.allocated_texture_count;
-        let allowed_retained_count = (self.allocated_texture_count as f32 * 0.25).ceil() as usize;
+        let allowed_retained_count = (self.allocated_texture_count as f32 * 0.10).ceil() as usize;
         let do_gc = free_texture_count > allowed_retained_count;
 
         if do_gc {

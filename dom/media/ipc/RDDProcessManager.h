@@ -7,9 +7,11 @@
 #include "mozilla/PRDDChild.h"
 #include "mozilla/PRemoteMediaManagerChild.h"
 #include "mozilla/RDDProcessHost.h"
+#include "mozilla/TimeStamp.h"
 #include "mozilla/dom/ipc/IdType.h"
 #include "mozilla/ipc/TaskFactory.h"
 #include "nsIObserver.h"
+#include "nsITimer.h"
 
 namespace mozilla {
 
@@ -83,6 +85,9 @@ class RDDProcessManager final : public RDDProcessHost::Listener {
 
   // Shutdown the RDD process.
   void DestroyProcess();
+  void OnMemoryPressure();
+  void ScheduleIdleShutdownCheck();
+  void MaybeShutdownIfIdle();
 
   bool IsShutdown() const;
 
@@ -121,6 +126,8 @@ class RDDProcessManager final : public RDDProcessHost::Listener {
   // Promise will be resolved when the RDD process has been fully started and
   // VideoBridge configured. Only accessed on the main thread.
   RefPtr<GenericNonExclusivePromise> mLaunchRDDPromise;
+  TimeStamp mLastActivityTime;
+  nsCOMPtr<nsITimer> mIdleShutdownTimer;
 };
 
 }  // namespace mozilla

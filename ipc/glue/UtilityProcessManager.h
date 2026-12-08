@@ -8,9 +8,11 @@
 #include "mozilla/ipc/UtilityProcessHost.h"
 #include "mozilla/EnumeratedArray.h"
 #include "mozilla/ProcInfo.h"
+#include "mozilla/TimeStamp.h"
 #include "mozilla/WeakPtr.h"
 #include "nsIAsyncShutdown.h"
 #include "nsIObserver.h"
+#include "nsITimer.h"
 #include "nsTArray.h"
 
 #include "mozilla/PRemoteMediaManagerChild.h"
@@ -179,6 +181,9 @@ class UtilityProcessManager final : public UtilityProcessHost::Listener {
   // register the async shutdown blocker.
   void OnXPCOMShutdown();
   void OnPreferenceChange(const char16_t* aData);
+  void OnMemoryPressure();
+  void TouchSandboxActivity(SandboxingKind aSandbox);
+  void MaybeShutdownIdleProcesses(bool aImmediate);
 
   // Called once a UtilityProcessHost has completed its shutdown sequence.
   void OnProcessShutdownComplete();
@@ -268,6 +273,10 @@ class UtilityProcessManager final : public UtilityProcessHost::Listener {
   EnumeratedArray<SandboxingKind, RefPtr<UtilityProcessKeepAlive>,
                   size_t(SandboxingKind::COUNT)>
       mSharedKeepAlives;
+
+  EnumeratedArray<SandboxingKind, TimeStamp, size_t(SandboxingKind::COUNT)>
+      mLastSandboxActivity;
+  nsCOMPtr<nsITimer> mIdleCleanupTimer;
 
   // Core of both StartUtility() entry points: binds aActor to aProcess once
   // aLaunchPromise resolves. The launch promise is passed in rather than read

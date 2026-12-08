@@ -105,6 +105,11 @@ void BufferRecycleBin::RecycleBuffer(UniquePtr<uint8_t[]> aBuffer,
   if (!mRecycledBuffers.IsEmpty() && aSize != mRecycledBufferSize) {
     mRecycledBuffers.Clear();
   }
+  const size_t maxBuffers = aSize > (8 * 1024 * 1024) ? 2 : 6;
+  if (mRecycledBuffers.Length() >= maxBuffers) {
+    // Cap recycled YCbCr buffers so software video frames cannot grow unbounded.
+    return;
+  }
   mRecycledBufferSize = aSize;
   mRecycledBuffers.AppendElement(std::move(aBuffer));
 }

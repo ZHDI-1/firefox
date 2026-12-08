@@ -1893,10 +1893,12 @@ impl ResourceCache {
         // number of frames. For now this is set at 320 MB (10x the normal memory threshold).
         //
         // [1] https://bugzilla.mozilla.org/show_bug.cgi?id=1494099
+        // Tighter render target GC: 16 MiB normal / 96 MiB red line / 30 frames
+        // (down from 64 MiB / 320 MiB / 60 frames).
         self.gc_render_targets(
-            64 * 1024 * 1024,
-            32 * 1024 * 1024 * 10,
-            60,
+            16 * 1024 * 1024,
+            96 * 1024 * 1024,
+            30,
         );
 
         self.texture_cache.end_frame(profile);

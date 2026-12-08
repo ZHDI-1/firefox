@@ -583,6 +583,8 @@ class TrackBuffersManager final
   bool mEnded MOZ_GUARDED_BY(mMutex) = false;
   // End mutex protected members.
 
+  void OnMemoryPressure();
+
   // EventTargetCapability used to ensure we're running on the task queue
   // as expected for various accesses.
   // TODO: we could store only this and dispatch to it, rather than also having
@@ -591,6 +593,9 @@ class TrackBuffersManager final
   Maybe<EventTargetCapability<TaskQueue>> mTaskQueueCapability;
 
   Maybe<media::TimeUnit> mFrameEndTimeBeforeRecreateDemuxer;
+
+  class MemoryPressureObserver;
+  RefPtr<MemoryPressureObserver> mMemoryPressureObserver;
 };
 
 }  // namespace mozilla

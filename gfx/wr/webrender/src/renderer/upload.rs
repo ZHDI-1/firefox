@@ -781,9 +781,9 @@ impl UploadTexturePool {
                 }
             }
 
-            if num_reusable_textures < 8 {
-                // Don't deallocate textures for another 120 frames.
-                self.delay_texture_deallocation[format_idx] = self.current_frame + 120;
+            if num_reusable_textures < 4 {
+                // Don't deallocate textures for another 45 frames.
+                self.delay_texture_deallocation[format_idx] = self.current_frame + 45;
             }
 
             // Deallocate up to 4 staging textures every frame.
@@ -806,8 +806,8 @@ impl UploadTexturePool {
         // length of the temporary_buffers vec that we encountered this frame. Those
         // buffers were not touched and we deallocate some if there are a lot of them.
         let unused_buffers = self.min_temporary_buffers;
-        if unused_buffers < 8 {
-            self.delay_buffer_deallocation = self.current_frame + 120;
+        if unused_buffers < 3 {
+            self.delay_buffer_deallocation = self.current_frame + 45;
         }
         let to_remove = if self.current_frame > self.delay_buffer_deallocation  {
             unused_buffers.min(4)

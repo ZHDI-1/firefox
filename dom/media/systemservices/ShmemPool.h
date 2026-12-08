@@ -112,6 +112,20 @@ class ShmemPool final {
       mPoolFree++;
     }
 
+    // Trim excess free buffers in DynamicPool so temporary frame spikes do not
+    // pin unbounded Shmems until actor destruction.
+    constexpr size_t kMaxDynamicFreeBuffers = 6;
+    while (mPoolType == PoolType::DynamicPool &&
+           mPoolFree > kMaxDynamicFreeBuffers) {
+      ShmemBuffer& excess = mShmemPool[mPoolFree - 1];
+      if (excess.mInitialized) {
+        aInstance->DeallocShmem(excess.mShmem);
+        excess.mInitialized = false;
+      }
+      mShmemPool.RemoveElementAt(mPoolFree - 1);
+      mPoolFree--;
+    }
+
     ShmemBuffer& res = mShmemPool[mPoolFree - 1];
 
     if (!res.mInitialized) {
@@ -126,10 +140,11 @@ class ShmemPool final {
     MOZ_DIAGNOSTIC_ASSERT(res.mShmem.IsWritable(),
                           "Shmem in Pool is not writable?");
 
-    // Prepare buffer, increase size if needed (we never shrink as we don't
-    // maintain seperate sized pools and we don't want to keep reallocating)
-    if (res.mShmem.Size<char>() < aSize) {
-      SHMEMPOOL_LOG(("Size change/increase in Shmem Pool"));
+    // Resize buffer if too small, or shrink significantly oversized buffers
+    // (>2x requested and >256 KiB) to avoid permanent high-water pinning.
+    const size_t curSize = res.mShmem.Size<char>();
+    if (curSize < aSize || (curSize > aSize * 2 && curSize > 256 * 1024)) {
+      SHMEMPOOL_LOG(("Size change in Shmem Pool"));
       aInstance->DeallocShmem(res.mShmem);
       res.mInitialized = false;
       // this may fail; always check return value

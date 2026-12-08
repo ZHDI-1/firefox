@@ -3587,8 +3587,13 @@ bool MediaDecoderStateMachine::HaveEnoughDecodedAudio() const {
 
 bool MediaDecoderStateMachine::HaveEnoughDecodedVideo() const {
   MOZ_ASSERT(OnTaskQueue());
-  return static_cast<double>(VideoQueue().GetSize()) >=
-             GetAmpleVideoFrames() * mPlaybackRate + 1 &&
+  // Cap playback-rate scaling on software video decoders so high-speed 4K SW
+  // streams do not allocate >500 MiB of decoded YUV frames in mVideoQueue.
+  double targetFrames = GetAmpleVideoFrames() * mPlaybackRate + 1;
+  if (!mReader->VideoIsHardwareAccelerated()) {
+    targetFrames = std::min(targetFrames, 10.0);
+  }
+  return static_cast<double>(VideoQueue().GetSize()) >= targetFrames &&
          IsVideoDataEnoughComparedWithAudio();
 }
 

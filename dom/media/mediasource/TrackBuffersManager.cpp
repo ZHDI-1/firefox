@@ -18,8 +18,12 @@
 #include "mozilla/Preferences.h"
 #include "mozilla/ProfilerLabels.h"
 #include "mozilla/ProfilerMarkers.h"
+#include "mozilla/Services.h"
 #include "mozilla/StaticPrefs_media.h"
+#include "nsIObserver.h"
+#include "nsIObserverService.h"
 #include "nsMimeTypes.h"
+#include "nsWeakReference.h"
 
 extern mozilla::LogModule* GetMediaSourceLog();
 
@@ -79,6 +83,49 @@ class DispatchKeyNeededEvent : public Runnable {
   nsString mInitDataType;
 };
 
+class TrackBuffersManager::MemoryPressureObserver final
+    : public nsIObserver,
+      public nsSupportsWeakReference {
+ public:
+  NS_DECL_ISUPPORTS
+  explicit MemoryPressureObserver(TrackBuffersManager* aOwner)
+      : mOwner(aOwner) {}
+  void ClearOwner() { mOwner = nullptr; }
+
+  NS_IMETHOD Observe(nsISupports*, const char* aTopic,
+                     const char16_t*) override {
+    if (mOwner && strcmp(aTopic, "memory-pressure") == 0) {
+      mOwner->OnMemoryPressure();
+    }
+    return NS_OK;
+  }
+
+ private:
+  ~MemoryPressureObserver() = default;
+  TrackBuffersManager* mOwner;
+};
+
+NS_IMPL_ISUPPORTS(TrackBuffersManager::MemoryPressureObserver, nsIObserver,
+                  nsISupportsWeakReference)
+
+void TrackBuffersManager::OnMemoryPressure() {
+  MOZ_ASSERT(NS_IsMainThread());
+  if (!mParentDecoder) {
+    return;
+  }
+  const int64_t currentBytes = GetSize();
+  if (currentBytes <= 0) {
+    return;
+  }
+  const TrackInfo::TrackType trackType =
+      HasVideo() ? TrackInfo::kVideoTrack : TrackInfo::kAudioTrack;
+  const TimeUnit playbackTime =
+      TimeUnit::FromSeconds(mParentDecoder->GetCurrentTime());
+  // Evict down to 50% of current buffered size behind playback position.
+  QueueTask(new EvictDataTask(playbackTime, currentBytes / 2));
+  (void)trackType;
+}
+
 TrackBuffersManager::TrackBuffersManager(MediaSourceDecoder* aParentDecoder,
                                          const MediaContainerType& aType)
     : mBufferFull(false),
@@ -104,9 +151,19 @@ TrackBuffersManager::TrackBuffersManager(MediaSourceDecoder* aParentDecoder,
       mTaskQueueCapability(Some(EventTargetCapability{mTaskQueue.get()})) {
   MOZ_ASSERT(NS_IsMainThread(), "Must be instanciated on the main thread");
   DDLINKCHILD("parser", mParser.get());
+  mMemoryPressureObserver = new MemoryPressureObserver(this);
+  if (nsCOMPtr<nsIObserverService> obs = services::GetObserverService()) {
+    obs->AddObserver(mMemoryPressureObserver, "memory-pressure", true);
+  }
 }
 
-TrackBuffersManager::~TrackBuffersManager() { ShutdownDemuxers(); }
+TrackBuffersManager::~TrackBuffersManager() {
+  if (mMemoryPressureObserver) {
+    mMemoryPressureObserver->ClearOwner();
+    mMemoryPressureObserver = nullptr;
+  }
+  ShutdownDemuxers();
+}
 
 RefPtr<TrackBuffersManager::AppendPromise> TrackBuffersManager::AppendData(
     already_AddRefed<MediaByteBuffer> aData,

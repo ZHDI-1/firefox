@@ -5,7 +5,11 @@
 
 #include "RDDChild.h"
 #include "RDDProcessHost.h"
+#include "mozilla/Hal.h"
 #include "mozilla/MemoryReportingProcess.h"
+#include "mozilla/Services.h"
+#include "nsIObserverService.h"
+#include "nsITimer.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/ProfilerMarkers.h"
 #include "mozilla/RemoteMediaManagerChild.h"
@@ -59,6 +63,9 @@ RDDProcessManager::RDDProcessManager()
   // forward them to the process once it is running.
   nsContentUtils::RegisterShutdownObserver(mObserver);
   Preferences::AddStrongObserver(mObserver, "");
+  if (nsCOMPtr<nsIObserverService> obs = services::GetObserverService()) {
+    obs->AddObserver(mObserver, "memory-pressure", false);
+  }
 }
 
 RDDProcessManager::~RDDProcessManager() {
@@ -81,14 +88,75 @@ RDDProcessManager::Observer::Observe(nsISupports* aSubject, const char* aTopic,
     mManager->OnXPCOMShutdown();
   } else if (!strcmp(aTopic, "nsPref:changed")) {
     mManager->OnPreferenceChange(aData);
+  } else if (!strcmp(aTopic, "memory-pressure")) {
+    mManager->OnMemoryPressure();
   }
   return NS_OK;
 }
 
 void RDDProcessManager::OnXPCOMShutdown() {
   MOZ_ASSERT(NS_IsMainThread());
+  if (mIdleShutdownTimer) {
+    mIdleShutdownTimer->Cancel();
+    mIdleShutdownTimer = nullptr;
+  }
+  if (nsCOMPtr<nsIObserverService> obs = services::GetObserverService()) {
+    obs->RemoveObserver(mObserver, "memory-pressure");
+  }
   nsContentUtils::UnregisterShutdownObserver(mObserver);
   Preferences::RemoveObserver(mObserver, "");
+}
+
+void RDDProcessManager::ScheduleIdleShutdownCheck() {
+  MOZ_ASSERT(NS_IsMainThread());
+  mLastActivityTime = TimeStamp::Now();
+  if (mIdleShutdownTimer) {
+    mIdleShutdownTimer->Cancel();
+    mIdleShutdownTimer = nullptr;
+  }
+  NS_NewTimerWithCallback(
+      getter_AddRefs(mIdleShutdownTimer),
+      [](nsITimer*) {
+        if (RDDProcessManager* mgr = RDDProcessManager::Get()) {
+          mgr->MaybeShutdownIfIdle();
+        }
+      },
+      60000, nsITimer::TYPE_ONE_SHOT_LOW_PRIORITY,
+      "RDDProcessManager::IdleShutdown"_ns);
+}
+
+void RDDProcessManager::MaybeShutdownIfIdle() {
+  MOZ_ASSERT(NS_IsMainThread());
+  mIdleShutdownTimer = nullptr;
+  if (!mProcess || IsShutdown()) {
+    return;
+  }
+  hal::WakeLockInformation videoLock, audioLock;
+  hal::GetWakeLockInfo(u"video-playing"_ns, &videoLock);
+  hal::GetWakeLockInfo(u"audio-playing"_ns, &audioLock);
+  if (videoLock.numLocks() > 0 || audioLock.numLocks() > 0) {
+    ScheduleIdleShutdownCheck();
+    return;
+  }
+  if (!mLastActivityTime.IsNull() &&
+      (TimeStamp::Now() - mLastActivityTime).ToSeconds() >= 55.0) {
+    DestroyProcess();
+  } else {
+    ScheduleIdleShutdownCheck();
+  }
+}
+
+void RDDProcessManager::OnMemoryPressure() {
+  MOZ_ASSERT(NS_IsMainThread());
+  if (!mProcess || IsShutdown()) {
+    return;
+  }
+  hal::WakeLockInformation videoLock, audioLock;
+  hal::GetWakeLockInfo(u"video-playing"_ns, &videoLock);
+  hal::GetWakeLockInfo(u"audio-playing"_ns, &audioLock);
+  if (videoLock.numLocks() == 0 && audioLock.numLocks() == 0) {
+    DestroyProcess();
+  }
 }
 
 void RDDProcessManager::OnPreferenceChange(const char16_t* aData) {
@@ -135,6 +203,7 @@ RefPtr<GenericNonExclusivePromise> RDDProcessManager::LaunchRDDProcess() {
 
   if (mProcess) {
     MOZ_DIAGNOSTIC_ASSERT(mLaunchRDDPromise);
+    ScheduleIdleShutdownCheck();
     return mLaunchRDDPromise;
   }
 
@@ -335,6 +404,7 @@ bool RDDProcessManager::CreateContentBridge(
   }
 
   mRDDChild->SendNewContentRemoteMediaManager(std::move(parentPipe), aParentId);
+  ScheduleIdleShutdownCheck();
 
   *aOutRemoteMediaManager = std::move(childPipe);
   return true;

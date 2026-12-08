@@ -6,6 +6,10 @@
 #include "JSOracleParent.h"
 #include "mozilla/AppShutdown.h"
 #include "mozilla/Components.h"
+#include "mozilla/Hal.h"
+#include "mozilla/Services.h"
+#include "nsIObserverService.h"
+#include "nsITimer.h"
 #include "mozilla/ipc/UtilityProcessHost.h"
 #include "mozilla/MemoryReportingProcess.h"
 #include "mozilla/Preferences.h"
@@ -109,6 +113,9 @@ void UtilityProcessManager::Init() {
   mObserver = new Observer(this);
   nsContentUtils::RegisterShutdownObserver(mObserver);
   Preferences::AddStrongObserver(mObserver, "");
+  if (nsCOMPtr<nsIObserverService> obs = services::GetObserverService()) {
+    obs->AddObserver(mObserver, "memory-pressure", false);
+  }
 
   RegisterShutdownBlocker();
 }
@@ -197,8 +204,68 @@ UtilityProcessManager::Observer::Observe(nsISupports* /*aSubject*/,
     mManager->OnXPCOMShutdown();
   } else if (!strcmp(aTopic, "nsPref:changed")) {
     mManager->OnPreferenceChange(aData);
+  } else if (!strcmp(aTopic, "memory-pressure")) {
+    mManager->OnMemoryPressure();
   }
   return NS_OK;
+}
+
+void UtilityProcessManager::TouchSandboxActivity(SandboxingKind aSandbox) {
+  MOZ_ASSERT(NS_IsMainThread());
+  mLastSandboxActivity[aSandbox] = TimeStamp::Now();
+  if (!mIdleCleanupTimer && !IsShutdown()) {
+    NS_NewTimerWithCallback(
+        getter_AddRefs(mIdleCleanupTimer),
+        [](nsITimer*) {
+          if (RefPtr<UtilityProcessManager> mgr =
+                  UtilityProcessManager::GetIfExists()) {
+            mgr->MaybeShutdownIdleProcesses(/* aImmediate = */ false);
+          }
+        },
+        60000, nsITimer::TYPE_REPEATING_SLACK_LOW_PRIORITY,
+        "UtilityProcessManager::IdleCleanup"_ns);
+  }
+}
+
+void UtilityProcessManager::MaybeShutdownIdleProcesses(bool aImmediate) {
+  MOZ_ASSERT(NS_IsMainThread());
+  if (IsShutdown()) {
+    return;
+  }
+  hal::WakeLockInformation audioLock, videoLock;
+  hal::GetWakeLockInfo(u"audio-playing"_ns, &audioLock);
+  hal::GetWakeLockInfo(u"video-playing"_ns, &videoLock);
+  const bool mediaActive = audioLock.numLocks() > 0 || videoLock.numLocks() > 0;
+  const TimeStamp now = TimeStamp::Now();
+  bool anyKeepAliveRemaining = false;
+
+  for (size_t i = 0; i < size_t(SandboxingKind::COUNT); ++i) {
+    SandboxingKind kind = static_cast<SandboxingKind>(i);
+    if (!mSharedKeepAlives[kind]) {
+      continue;
+    }
+    if (mediaActive) {
+      anyKeepAliveRemaining = true;
+      continue;
+    }
+    const TimeStamp last = mLastSandboxActivity[kind];
+    if (aImmediate || last.IsNull() || (now - last).ToSeconds() >= 55.0) {
+      // Drops only the manager's shared keep-alive; any active caller holding
+      // its own UtilityProcessKeepAlive keeps the process alive safely.
+      CleanShutdown(kind);
+    } else {
+      anyKeepAliveRemaining = true;
+    }
+  }
+
+  if (!anyKeepAliveRemaining && mIdleCleanupTimer) {
+    mIdleCleanupTimer->Cancel();
+    mIdleCleanupTimer = nullptr;
+  }
+}
+
+void UtilityProcessManager::OnMemoryPressure() {
+  MaybeShutdownIdleProcesses(/* aImmediate = */ true);
 }
 
 void UtilityProcessManager::OnXPCOMWillShutdown() {
@@ -221,7 +288,14 @@ void UtilityProcessManager::OnXPCOMShutdown() {
   LOGD("[%p] UtilityProcessManager::OnXPCOMShutdown", this);
 
   MOZ_ASSERT(NS_IsMainThread());
+  if (mIdleCleanupTimer) {
+    mIdleCleanupTimer->Cancel();
+    mIdleCleanupTimer = nullptr;
+  }
   if (mObserver) {
+    if (nsCOMPtr<nsIObserverService> obs = services::GetObserverService()) {
+      obs->RemoveObserver(mObserver, "memory-pressure");
+    }
     nsContentUtils::UnregisterShutdownObserver(mObserver);
   }
 
@@ -280,6 +354,7 @@ void UtilityProcessManager::RegisterActor(
           ("UTILITYACTOR [childID = %" PRIi32 "] [actorName = %s]",
            p->mProcess->GetChildID(), dom::GetEnumString(aActorName).get()));
       p->mActors.AppendElement(aActorName);
+      TouchSandboxActivity(p->mSandbox);
       return;
     }
   }
@@ -304,6 +379,7 @@ UtilityProcessManager::LaunchProcess(SandboxingKind aSandbox) {
     return RetPromise::CreateAndReject(
         LaunchError("UPM::LaunchProcess(): IsShutdown()"), __func__);
   }
+  TouchSandboxActivity(aSandbox);
 
   RefPtr<UtilityProcessKeepAlive>& keepAlive = mSharedKeepAlives[aSandbox];
   if (!keepAlive) {
@@ -837,6 +913,13 @@ void UtilityProcessManager::DestroyProcess(ProcessFields* aProcess) {
   }
 
   if (mProcesses.IsEmpty() && mObserver) {
+    if (mIdleCleanupTimer) {
+      mIdleCleanupTimer->Cancel();
+      mIdleCleanupTimer = nullptr;
+    }
+    if (nsCOMPtr<nsIObserverService> obs = services::GetObserverService()) {
+      obs->RemoveObserver(mObserver, "memory-pressure");
+    }
     Preferences::RemoveObserver(mObserver, "");
     mObserver = nullptr;
   }

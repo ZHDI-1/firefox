@@ -939,6 +939,11 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
   bool mHibernationSuspended : 1;
   uint8_t mHibernationLevel = 0;
 
+ public:
+  uint8_t GetHibernationLevel() const { return mHibernationLevel; }
+
+ private:
+
   // Whether we're artificially preserving layers.
   bool mIsPreservingLayers : 1;
 

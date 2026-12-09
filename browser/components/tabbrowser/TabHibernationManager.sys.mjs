@@ -14,6 +14,7 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   setInterval: "resource://gre/modules/Timer.sys.mjs",
   clearInterval: "resource://gre/modules/Timer.sys.mjs",
+  setTimeout: "resource://gre/modules/Timer.sys.mjs",
   TabUnloader: "moz-src:///browser/components/tabbrowser/TabUnloader.sys.mjs",
   UnloadableModuleSandbox: "resource://gre/modules/UnloadableModuleSandbox.sys.mjs",
 });
@@ -29,6 +30,7 @@ export var TabHibernationManager = {
   _timerId: null,
   _tabTiers: new WeakMap(),
   _lastActiveTime: new WeakMap(),
+  _lastRepackTime: new WeakMap(),
   _lastParentTrimAt: 0,
   _lastTabCountSeen: 0,
 
@@ -218,6 +220,25 @@ export var TabHibernationManager = {
             promotedThisTick++;
           }
           this._setTabTier(tab, targetTier);
+          if (targetTier >= 3) {
+            this._lastRepackTime.set(tab, now);
+          }
+        } else if (curTier >= 3) {
+          // Periodic L3 re-pack pass (every 45s) — zero-cost for already-frozen
+          // zones, re-freezes any zones thawed by CC or minimizeMemoryUsage.
+          const lastRepack = this._lastRepackTime.get(tab) || lastActive;
+          if (now - lastRepack >= 45000 && promotedThisTick < maxHeavyPerTick) {
+            promotedThisTick++;
+            this._lastRepackTime.set(tab, now);
+            try {
+              const fl = tab.linkedBrowser?.frameLoader;
+              if (fl && fl.isRemoteFrame) {
+                fl.setHibernationLevel(30);
+              }
+            } catch {
+              // Ignore teardown.
+            }
+          }
         }
       }
     }
@@ -266,6 +287,30 @@ export var TabHibernationManager = {
         }
       }
       this._trimParentProcess();
+      // After heap-minimize / memory-pressure finishes its synchronous full GC
+      // (which thaws L3-frozen zones for collection), re-pack all quiet L3 tabs
+      // so frozen memory stays compressed instead of inflating after minimize!
+      if (data === "heap-minimize" || data === "low-memory") {
+        lazy.setTimeout(() => {
+          for (let win of Services.wm.getEnumerator("navigator:browser")) {
+            if (!win || win.closed || !win.gBrowser) {
+              continue;
+            }
+            for (const tab of win.gBrowser.tabs) {
+              if (!this._isProtectedTab(tab) && (this._tabTiers.get(tab) || 0) >= 3) {
+                try {
+                  const fl = tab.linkedBrowser?.frameLoader;
+                  if (fl && fl.isRemoteFrame) {
+                    fl.setHibernationLevel(30);
+                  }
+                } catch {
+                  // Ignore teardown.
+                }
+              }
+            }
+          }
+        }, 1200);
+      }
       // If ongoing critical pressure, let TabUnloader handle L4 discard.
       if (data === "heap-minimize") {
         try {

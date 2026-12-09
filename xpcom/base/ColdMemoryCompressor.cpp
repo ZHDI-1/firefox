@@ -12,6 +12,7 @@
 
 #include "js/GCAPI.h"
 #include "mozilla/Atomics.h"
+#include "zlib.h"
 // Guard against zlib's `#define compress MOZ_Z_compress` in unified builds.
 #ifdef compress
 #  undef compress
@@ -39,8 +40,14 @@ enum class BlockState : uint8_t {
   ThawedByFault = 2,
 };
 
+enum class Codec : uint8_t {
+  LZ4 = 0,
+  Zlib = 1,
+};
+
 struct ColdBlock {
   BlockState mState = BlockState::Free;
+  Codec mCodec = Codec::LZ4;
   bool mProtected = false;
   uint64_t mOwnerId = 0;
   uintptr_t mAlignedStart = 0;
@@ -149,11 +156,78 @@ static bool ProtectReadWrite(void* aAlignedStart, size_t aAlignedLen) {
 #endif
 }
 
+// Allocation-free static bump arena for raw-deflate inflate inside fault
+// handlers (always serialized under AutoColdSpinLock; raw inflate requires
+// ~40 KiB total for inflate_state + 32 KiB window).
+struct StaticInflateArena {
+  alignas(16) uint8_t mBuf[96 * 1024];
+  size_t mOffset = 0;
+};
+static StaticInflateArena sInflateArena;
+
+static voidpf ZlibArenaAlloc(voidpf aOpaque, uInt aItems, uInt aSize) {
+  auto* arena = static_cast<StaticInflateArena*>(aOpaque);
+  size_t bytes = size_t(aItems) * size_t(aSize);
+  bytes = (bytes + 15u) & ~size_t(15u);
+  if (bytes == 0 || arena->mOffset + bytes > sizeof(arena->mBuf)) {
+    return Z_NULL;
+  }
+  void* ptr = arena->mBuf + arena->mOffset;
+  arena->mOffset += bytes;
+  return ptr;
+}
+
+static void ZlibArenaFree(voidpf /*aOpaque*/, voidpf /*aAddr*/) {}
+
+static bool DecompressRawDeflateNoAlloc(const uint8_t* aSrc, size_t aSrcLen,
+                                        uint8_t* aDst, size_t aDstLen) {
+  sInflateArena.mOffset = 0;
+  z_stream zs{};
+  zs.zalloc = &ZlibArenaAlloc;
+  zs.zfree = &ZlibArenaFree;
+  zs.opaque = &sInflateArena;
+  zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(aSrc));
+  zs.avail_in = static_cast<uInt>(aSrcLen);
+  zs.next_out = reinterpret_cast<Bytef*>(aDst);
+  zs.avail_out = static_cast<uInt>(aDstLen);
+  if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+    return false;
+  }
+  int ret = inflate(&zs, Z_FINISH);
+  size_t produced = zs.total_out;
+  inflateEnd(&zs);
+  return ret == Z_STREAM_END && produced == aDstLen;
+}
+
+static size_t CompressRawDeflate(const uint8_t* aSrc, size_t aSrcLen,
+                                 uint8_t* aDst, size_t aDstCap) {
+  z_stream zs{};
+  if (deflateInit2(&zs, 3, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) !=
+      Z_OK) {
+    return 0;
+  }
+  zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(aSrc));
+  zs.avail_in = static_cast<uInt>(aSrcLen);
+  zs.next_out = reinterpret_cast<Bytef*>(aDst);
+  zs.avail_out = static_cast<uInt>(aDstCap);
+  int ret = deflate(&zs, Z_FINISH);
+  size_t outLen = zs.total_out;
+  deflateEnd(&zs);
+  return (ret == Z_STREAM_END && outLen > 0) ? outLen : 0;
+}
+
 static void DecompressBlockInPlace(const ColdBlock& aBlock) {
   if (aBlock.mProtected) {
     bool okProt = ProtectReadWrite(
         reinterpret_cast<void*>(aBlock.mAlignedStart), aBlock.mAlignedLen);
     MOZ_RELEASE_ASSERT(okProt, "ColdMemoryCompressor mprotect RW failed");
+  }
+  if (aBlock.mCodec == Codec::Zlib) {
+    bool ok = DecompressRawDeflateNoAlloc(
+        aBlock.mCompressedPtr, aBlock.mCompressedLen,
+        reinterpret_cast<uint8_t*>(aBlock.mAlignedStart), aBlock.mAlignedLen);
+    MOZ_RELEASE_ASSERT(ok, "ColdMemoryCompressor zlib decompression failed");
+    return;
   }
   size_t outSize = 0;
   bool ok = Compression::LZ4::decompress(
@@ -444,16 +518,42 @@ bool ColdMemoryCompressor::CompressRange(uint64_t aOwnerId, void* aPtr,
   }
 
   // Allocate & compress strictly OUTSIDE spinlock.
+  // Hybrid codec (Wave I Round 2): Always try LZ4 first (~4 GiB/s decompress).
+  // When LZ4 output >= 20% of original size (dense JS heap / bytecode / text),
+  // try raw-deflate level 3 and adopt it if it saves >= 15% more RAM.
   size_t maxOut = Compression::LZ4::maxCompressedSize(alignedLen);
   uint8_t* scratch = static_cast<uint8_t*>(std::malloc(maxOut));
   if (!scratch) {
     return false;
   }
 
+  Codec chosenCodec = Codec::LZ4;
   size_t compressedLen = Compression::LZ4::compress(
       reinterpret_cast<const char*>(alignedStart), alignedLen,
       reinterpret_cast<char*>(scratch));
-  if (compressedLen == 0 || compressedLen >= (alignedLen * 85u) / 100u) {
+  if (compressedLen == 0) {
+    std::free(scratch);
+    return false;
+  }
+
+  if (compressedLen >= (alignedLen * 20u) / 100u && alignedLen <= 256 * 1024) {
+    uint8_t* zScratch = static_cast<uint8_t*>(std::malloc(compressedLen));
+    if (zScratch) {
+      size_t zLen = CompressRawDeflate(
+          reinterpret_cast<const uint8_t*>(alignedStart), alignedLen, zScratch,
+          compressedLen);
+      if (zLen > 0 && zLen < (compressedLen * 85u) / 100u) {
+        std::free(scratch);
+        scratch = zScratch;
+        compressedLen = zLen;
+        chosenCodec = Codec::Zlib;
+      } else {
+        std::free(zScratch);
+      }
+    }
+  }
+
+  if (compressedLen >= (alignedLen * 85u) / 100u) {
     std::free(scratch);
     return false;
   }
@@ -482,6 +582,7 @@ bool ColdMemoryCompressor::CompressRange(uint64_t aOwnerId, void* aPtr,
         discardFailed = true;
       } else {
         slot->mState = BlockState::Active;
+        slot->mCodec = chosenCodec;
         slot->mProtected = useProtNone;
         slot->mOwnerId = aOwnerId;
         slot->mAlignedStart = alignedStart;
@@ -518,6 +619,7 @@ bool ColdMemoryCompressor::CompressRange(uint64_t aOwnerId, void* aPtr,
         if (DiscardPhysicalPages(reinterpret_cast<void*>(alignedStart),
                                  alignedLen, useProtNone)) {
           slot->mState = BlockState::Active;
+          slot->mCodec = chosenCodec;
           slot->mProtected = useProtNone;
           slot->mOwnerId = aOwnerId;
           slot->mAlignedStart = alignedStart;
@@ -802,9 +904,17 @@ size_t ColdMemoryCompressor::CompressRealmBuffers(JSContext* aCx,
 
 /* static */
 size_t ColdMemoryCompressor::CompressZoneChunks(JSContext* aCx,
-                                                JS::Zone* aZone) {
+                                                JS::Zone* aZone,
+                                                bool aAllowMultiRealm) {
   EnsureInitialized();
   if (!aCx || !aZone) {
+    return 0;
+  }
+  const uint64_t zoneOwnerId = kZoneOwnerTag | uint64_t(uintptr_t(aZone));
+  // CRITICAL (Wave I Round 2): Never walk ArenaIter on a Zone that already has
+  // frozen PROT_NONE chunks — doing so would fault-decompress every ArenaChunk
+  // just to re-compress it!
+  if (HasColdBlocksForOwner(zoneOwnerId)) {
     return 0;
   }
   // Whole-zone chunk freezing REQUIRES an active page-fault handler so any
@@ -817,7 +927,7 @@ size_t ColdMemoryCompressor::CompressZoneChunks(JSContext* aCx,
     uint64_t mOwnerId;
     size_t mCompressedCount = 0;
   };
-  VisitorCtx ctx{kZoneOwnerTag | uint64_t(uintptr_t(aZone)), 0};
+  VisitorCtx ctx{zoneOwnerId, 0};
 
   JS::ForEachColdZoneChunk(
       aCx, aZone,
@@ -827,8 +937,54 @@ size_t ColdMemoryCompressor::CompressZoneChunks(JSContext* aCx,
             c->mOwnerId, aData, aByteLength, 64 * 1024,
             /* aProtectNone = */ true);
       },
-      &ctx);
+      &ctx, aAllowMultiRealm);
   return ctx.mCompressedCount;
+}
+
+/* static */
+size_t ColdMemoryCompressor::CompressAllProcessZones(JSContext* aCx) {
+  EnsureInitialized();
+  if (!aCx || !EnsureFaultHandlerForThread(aCx)) {
+    return 0;
+  }
+  struct ProcessCtx {
+    JSContext* mCx;
+    size_t mTotalBlocks = 0;
+  };
+  ProcessCtx pctx{aCx, 0};
+  JS::ForEachColdProcessZone(
+      aCx,
+      [](JS::Zone* aZone, void* aClosure) {
+        auto* p = static_cast<ProcessCtx*>(aClosure);
+        p->mTotalBlocks += ColdMemoryCompressor::CompressZoneChunks(
+            p->mCx, aZone, /* aAllowMultiRealm = */ true);
+      },
+      &pctx);
+  return pctx.mTotalBlocks;
+}
+
+/* static */
+size_t ColdMemoryCompressor::CompressRuntimeBuffers(JSContext* aCx,
+                                                    size_t aMinBytes) {
+  EnsureInitialized();
+  if (!aCx || !EnsureFaultHandlerForThread(aCx)) {
+    return 0;
+  }
+  struct RuntimeCtx {
+    uint64_t mOwnerId;
+    size_t mCompressedCount = 0;
+  };
+  RuntimeCtx rctx{kRuntimeOwnerTag | uint64_t(uintptr_t(aCx)), 0};
+  JS::ForEachColdRuntimeBuffers(
+      aCx, aMinBytes,
+      [](void* aData, size_t aByteLength, void* aClosure) {
+        auto* c = static_cast<RuntimeCtx*>(aClosure);
+        c->mCompressedCount += ColdMemoryCompressor::CompressRangeChunked(
+            c->mOwnerId, aData, aByteLength, 64 * 1024,
+            /* aProtectNone = */ true);
+      },
+      &rctx);
+  return rctx.mCompressedCount;
 }
 
 /* static */

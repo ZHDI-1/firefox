@@ -573,7 +573,10 @@ class PHC : public BaseAllocClass {
     // SetState() which will re-initialise the RNG and allocation delay.
 
 #ifdef NIGHTLY_BUILD
-    const size_t array_size = 16 * 1024 * 1024;
+    // Firefox ULTRA (Wave I Round 1): Start lean at 256 KiB instead of 16 MiB
+    // because PHC::Resize ignores shrink requests; PHCManager::InitPHCState
+    // can still grow upward (e.g. 1 MiB in Parent or TestPHCGrow) as needed.
+    const size_t array_size = 256 * 1024;
 #else
     // Before Bug 1867191 PHC used no more than approximately 1.1MB when it was
     // set to a round number of 256 pages.  To keep the size the same we now

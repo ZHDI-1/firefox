@@ -30,6 +30,7 @@
 #include "js/loader/ModuleLoaderBase.h"
 #include "mozilla/AntiTrackingUtils.h"
 #include "mozilla/BasePrincipal.h"
+#include "mozilla/ColdMemoryCompressor.h"
 #include "mozilla/CycleCollectedJSContext.h"
 #include "mozilla/ExtensionPolicyService.h"
 #include "mozilla/Mutex.h"
@@ -947,6 +948,17 @@ class MemoryPressureRunnable final : public WorkerControlRunnable {
 
   bool WorkerRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate) override {
     aWorkerPrivate->MemoryPressureInternal();
+    return true;
+  }
+};
+
+class ColdPackIdleWorkerRunnable final : public WorkerControlRunnable {
+ public:
+  explicit ColdPackIdleWorkerRunnable(WorkerPrivate* aWorkerPrivate)
+      : WorkerControlRunnable("ColdPackIdleWorkerRunnable") {}
+
+  bool WorkerRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate) override {
+    aWorkerPrivate->ColdPackIdleWorkerInternal(aCx);
     return true;
   }
 };
@@ -2574,6 +2586,14 @@ void WorkerPrivate::MemoryPressure() {
   AssertIsOnParentThread();
 
   RefPtr<MemoryPressureRunnable> runnable = new MemoryPressureRunnable(this);
+  (void)NS_WARN_IF(!runnable->Dispatch(this));
+}
+
+void WorkerPrivate::ColdPackIdleWorker() {
+  AssertIsOnParentThread();
+
+  RefPtr<ColdPackIdleWorkerRunnable> runnable =
+      new ColdPackIdleWorkerRunnable(this);
   (void)NS_WARN_IF(!runnable->Dispatch(this));
 }
 
@@ -6560,6 +6580,32 @@ void WorkerPrivate::MemoryPressureInternal() {
 
   for (uint32_t index = 0; index < data->mChildWorkers.Length(); index++) {
     data->mChildWorkers[index]->MemoryPressure();
+  }
+}
+
+void WorkerPrivate::ColdPackIdleWorkerInternal(JSContext* aCx) {
+  AssertIsOnWorkerThread();
+  auto data = mWorkerThreadAccessible.Access();
+
+  if (aCx && data->mScope) {
+    const uint64_t workerOwnerId =
+        ColdMemoryCompressor::kWorkerOwnerTag | uint64_t(uintptr_t(this));
+    if (!ColdMemoryCompressor::HasColdBlocksForOwner(workerOwnerId)) {
+      GarbageCollectInternal(aCx, /* aShrinking = */ true,
+                             /* aCollectChildren = */ false);
+      JS::DecommitUnusedArenas(aCx);
+      if (ColdMemoryCompressor::EnsureFaultHandlerForThread(aCx)) {
+        if (JS::Realm* realm = JS::GetCurrentRealmOrNull(aCx)) {
+          ColdMemoryCompressor::CompressRealmBuffers(aCx, realm, workerOwnerId,
+                                                     32 * 1024);
+        }
+        ColdMemoryCompressor::CompressAllProcessZones(aCx);
+      }
+    }
+  }
+
+  for (uint32_t index = 0; index < data->mChildWorkers.Length(); index++) {
+    data->mChildWorkers[index]->ColdPackIdleWorker();
   }
 }
 

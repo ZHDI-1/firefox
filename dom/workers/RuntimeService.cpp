@@ -2113,6 +2113,10 @@ void RuntimeService::MemoryPressureAllWorkers() {
   BroadcastAllWorkers([](auto& worker) { worker.MemoryPressure(); });
 }
 
+void RuntimeService::ColdPackAllWorkers() {
+  BroadcastAllWorkers([](auto& worker) { worker.ColdPackIdleWorker(); });
+}
+
 uint32_t RuntimeService::ClampedHardwareConcurrency(bool aRFPHardcoded,
                                                     bool aRFPTiered) const {
   // The Firefox Hardware Report says 34% of Firefox users have exactly 4 cores.

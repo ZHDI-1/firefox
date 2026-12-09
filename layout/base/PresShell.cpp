@@ -1052,6 +1052,7 @@ void PresShell::Destroy() {
   mFrameTreeHibernated = false;
   mPendingRestoreHibernatedScroll = false;
   mHibernationHistoryState = nullptr;
+  mHibernatedSubtreeRoots.Clear();
 
   NS_ASSERTION(!nsContentUtils::IsSafeToRunScript(),
                "destroy called on presshell while scripts not blocked");
@@ -10679,15 +10680,6 @@ void PresShell::HibernateFrameTree() {
     return;
   }
 
-  // Do not tear down the root frame tree of documents embedding live child
-  // iframes (nsSubDocumentFrame::Destroy would schedule HideViewer on their
-  // frameloaders). Each leaf subdocument hibernates its own frame tree instead.
-  if (dom::BrowsingContext* bc = mDocument->GetBrowsingContext()) {
-    if (!bc->Children().IsEmpty()) {
-      return;
-    }
-  }
-
   if (ScrollContainerFrame* sf = GetRootScrollContainerFrame()) {
     mHibernatedRootScrollPos = sf->GetScrollPosition();
   } else {
@@ -10696,18 +10688,84 @@ void PresShell::HibernateFrameTree() {
   (void)CaptureHistoryState(getter_AddRefs(mHibernationHistoryState));
 
   ShedTransientState(/* aClearTextRuns = */ true);
+  if (ServoStyleSet* styleSet = StyleSet()) {
+    styleSet->ClearCachedStyleData();
+  }
 
-  if (Element* root = mDocument->GetRootElement()) {
-    if (root->HasServoData() && root->GetPrimaryFrame()) {
+  Element* root = mDocument->GetRootElement();
+  if (!root || !root->HasServoData() || !root->GetPrimaryFrame()) {
+    return;
+  }
+
+  // Check whether this document embeds live child subdocuments/iframes.
+  bool hasSubdocs = false;
+  nsTHashSet<const nsINode*> keepAncestors;
+  if (dom::BrowsingContext* bc = mDocument->GetBrowsingContext()) {
+    if (!bc->Children().IsEmpty()) {
+      hasSubdocs = true;
+      for (const RefPtr<dom::BrowsingContext>& childBC : bc->Children()) {
+        for (nsINode* anc = childBC ? childBC->GetEmbedderElement() : nullptr;
+             anc; anc = anc->GetParentNode()) {
+          keepAncestors.Insert(anc);
+        }
+      }
+    }
+  }
+
+  if (!hasSubdocs) {
+    nsAutoScriptBlocker scriptBlocker;
+    ++mChangeNestCount;
+    FrameConstructor()->DestroyFramesFor(root);
+    RestyleManager::ClearServoDataFromSubtree(
+        root, RestyleManager::IncludeRoot::No);
+    --mChangeNestCount;
+    mNeedStyleFlush = false;
+    mNeedLayoutFlush = false;
+    mFrameTreeHibernated = true;
+  } else {
+    // Firefox ULTRA (Wave I Round 2): Selective subtree frame-tree hibernation!
+    // Real-world SPAs almost always embed 1-3 helper/ad/auth iframes; walk down
+    // the few iframe-ancestor branches and tear down frames + Servo ElementData
+    // on every sibling subtree that contains zero subdocuments!
+    nsTArray<Element*> toHibernate;
+    nsTArray<Element*> stack;
+    stack.AppendElement(root);
+    while (!stack.IsEmpty()) {
+      Element* cur = stack.PopLastElement();
+      for (nsIContent* child = cur->GetFirstChild(); child;
+           child = child->GetNextSibling()) {
+        if (!child->IsElement()) {
+          continue;
+        }
+        Element* childEl = child->AsElement();
+        if (keepAncestors.Contains(childEl)) {
+          stack.AppendElement(childEl);
+        } else if (childEl->HasServoData() && childEl->GetPrimaryFrame() &&
+                   !childEl->IsAnyOfHTMLElements(nsGkAtoms::iframe,
+                                                 nsGkAtoms::frame,
+                                                 nsGkAtoms::object,
+                                                 nsGkAtoms::embed)) {
+          toHibernate.AppendElement(childEl);
+        }
+      }
+    }
+    if (!toHibernate.IsEmpty()) {
       nsAutoScriptBlocker scriptBlocker;
       ++mChangeNestCount;
-      FrameConstructor()->DestroyFramesFor(root);
-      RestyleManager::ClearServoDataFromSubtree(
-          root, RestyleManager::IncludeRoot::No);
+      for (Element* el : toHibernate) {
+        if (el->HasServoData() && el->GetPrimaryFrame()) {
+          FrameConstructor()->DestroyFramesFor(el);
+          RestyleManager::ClearServoDataFromSubtree(
+              el, RestyleManager::IncludeRoot::No);
+          mHibernatedSubtreeRoots.AppendElement(el);
+        }
+      }
       --mChangeNestCount;
-      mNeedStyleFlush = false;
-      mNeedLayoutFlush = false;
-      mFrameTreeHibernated = true;
+      if (!mHibernatedSubtreeRoots.IsEmpty()) {
+        mNeedStyleFlush = false;
+        mNeedLayoutFlush = false;
+        mFrameTreeHibernated = true;
+      }
     }
   }
 
@@ -10783,7 +10841,20 @@ void PresShell::RestoreHibernatedFrameTree() {
     return;
   }
 
-  if (Element* root = mDocument->GetRootElement()) {
+  if (!mHibernatedSubtreeRoots.IsEmpty()) {
+    nsTArray<RefPtr<dom::Element>> roots = std::move(mHibernatedSubtreeRoots);
+    for (const RefPtr<dom::Element>& el : roots) {
+      if (el && el->IsInComposedDoc() && el->OwnerDoc() == mDocument) {
+        if (el->HasServoData()) {
+          mPresContext->RestyleManager()->PostRestyleEvent(
+              el, RestyleHint::RestyleSubtree(), nsChangeHint_ReconstructFrame);
+        } else {
+          PostRecreateFramesFor(el);
+        }
+      }
+    }
+    mPendingRestoreHibernatedScroll = true;
+  } else if (Element* root = mDocument->GetRootElement()) {
     if (root->HasServoData()) {
       mPresContext->RestyleManager()->PostRestyleEvent(
           root, RestyleHint::RestyleSubtree(), nsChangeHint_ReconstructFrame);

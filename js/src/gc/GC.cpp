@@ -2488,6 +2488,9 @@ void GCRuntime::decommitFreeArenas(const bool& cancel, AutoLockGC& lock) {
   // explicit Vector containing the Chunks we want to visit.
   Vector<ArenaChunk*, 0, SystemAllocPolicy> chunksToDecommit;
   for (AllZonesIter zone(rt); !zone.done(); zone.next()) {
+    if (JS::IsColdZoneFrozen(zone.get())) {
+      continue;
+    }
     for (ChunkPool::Iter chunk(zone->availableChunks(lock)); !chunk.done();
          chunk.next()) {
       if (chunk->info.numArenasFreeCommitted != 0 &&
@@ -2523,6 +2526,9 @@ void GCRuntime::decommitFreeArenas(const bool& cancel, AutoLockGC& lock) {
 void GCRuntime::decommitFreeArenasWithoutUnlocking(const AutoLockGC& lock) {
   MOZ_ASSERT(DecommitEnabled());
   for (AllZonesIter zone(rt); !zone.done(); zone.next()) {
+    if (JS::IsColdZoneFrozen(zone.get())) {
+      continue;
+    }
     for (ChunkPool::Iter chunk(zone->availableChunks(lock)); !chunk.done();
          chunk.next()) {
       chunk->decommitFreeArenasWithoutUnlocking(lock);
@@ -6308,6 +6314,15 @@ JS_PUBLIC_API bool JS::IsColdZoneFrozen(JS::Zone* zone) {
   return false;
 }
 
+void GCRuntime::thawColdZone(JS::Zone* zone) {
+  if (!zone) {
+    return;
+  }
+  if (auto cb = sColdZoneThawCallback.load()) {
+    cb(uint64_t(uintptr_t(zone)));
+  }
+}
+
 void GCRuntime::ThawColdZonesBeforeGC() {
   auto cb = sColdZoneThawCallback.load();
   if (!cb) {
@@ -6321,19 +6336,102 @@ void GCRuntime::ThawColdZonesBeforeGC() {
   }
 }
 
+void GCRuntime::decommitUnusedArenasNow() {
+  if (!DecommitEnabled() || isIncrementalGCInProgress()) {
+    return;
+  }
+  waitBackgroundSweepEnd();
+  waitBackgroundDecommitEnd();
+  AutoLockGC lock(this);
+  decommitFreeArenasWithoutUnlocking(lock);
+}
+
+JS_PUBLIC_API void JS::DecommitUnusedArenas(JSContext* cx) {
+  if (!cx) {
+    return;
+  }
+  cx->runtime()->gc.decommitUnusedArenasNow();
+}
+
+JS_PUBLIC_API void JS::ForEachColdRuntimeBuffers(JSContext* cx,
+                                                 size_t minBytes,
+                                                 JS::ColdBufferVisitor visitor,
+                                                 void* closure) {
+  if (!cx || !visitor) {
+    return;
+  }
+  JSRuntime* rt = cx->runtime();
+  if (rt->gc.isIncrementalGCInProgress()) {
+    return;
+  }
+  // 1. Visit large SharedImmutableScriptData buffers (bytecode + notes) while
+  // holding RefPtrs so concurrent finalization cannot free them mid-compress.
+  Vector<RefPtr<js::SharedImmutableScriptData>, 32, SystemAllocPolicy> scripts;
+  {
+    auto& table = rt->scriptDataTableHolder().getWithoutLock();
+    for (auto iter = table.iter(); !iter.done(); iter.next()) {
+      js::SharedImmutableScriptData* sisd = iter.get();
+      if (sisd && sisd->get() && !sisd->isExternalData()) {
+        auto span = sisd->get()->immutableData();
+        if (span.size() >= minBytes) {
+          if (!scripts.append(sisd)) {
+            break;
+          }
+        }
+      }
+    }
+  }
+  for (const RefPtr<js::SharedImmutableScriptData>& sisd : scripts) {
+    auto span = sisd->get()->immutableData();
+    visitor(const_cast<uint8_t*>(span.data()), span.size(), closure);
+  }
+  // 2. Visit large immutable JS source strings (>= minBytes) in
+  // SharedImmutableStringsCache.
+  js::SharedImmutableStringsCache::getSingleton().forEachColdString(
+      minBytes, visitor, closure);
+}
+
+JS_PUBLIC_API void JS::ForEachColdProcessZone(JSContext* cx,
+                                              JS::ColdZoneVisitor visitor,
+                                              void* closure) {
+  if (!cx || !visitor) {
+    return;
+  }
+  JSRuntime* rt = cx->runtime();
+  if (rt->gc.isIncrementalGCInProgress()) {
+    return;
+  }
+  Vector<JS::Zone*, 32, SystemAllocPolicy> zones;
+  for (ZonesIter zone(rt, SkipAtoms); !zone.done(); zone.next()) {
+    if (zone->isSystemZone() || zone->isAtomsZone()) {
+      continue;
+    }
+    if (!zones.append(zone.get())) {
+      break;
+    }
+  }
+  for (JS::Zone* z : zones) {
+    visitor(z, closure);
+  }
+}
+
 JS_PUBLIC_API void JS::ForEachColdZoneChunk(JSContext* cx, JS::Zone* zone,
                                             JS::ColdBufferVisitor visitor,
-                                            void* closure) {
+                                            void* closure,
+                                            bool allowMultiRealm) {
   if (!cx || !zone || !visitor || zone->isAtomsZone() || zone->isSystemZone()) {
     return;
   }
-  // Only freeze whole chunks for single-realm quiescent zones so we never
-  // freeze chunks shared with another active tab/realm.
+  // Freeze single-realm quiescent zones always, and multi-realm content zones
+  // when the caller guarantees every tab in this content process is suspended.
   size_t realmCount = 0;
   for (RealmsInZoneIter r(zone); !r.done(); r.next()) {
+    if (r->isSystem()) {
+      return;
+    }
     ++realmCount;
   }
-  if (realmCount != 1) {
+  if (realmCount == 0 || (!allowMultiRealm && realmCount != 1)) {
     return;
   }
   JSRuntime* rt = cx->runtime();
@@ -6341,8 +6439,16 @@ JS_PUBLIC_API void JS::ForEachColdZoneChunk(JSContext* cx, JS::Zone* zone,
     return;
   }
 
+  js::CancelOffThreadIonCompile(rt);
   rt->gc.evictNursery(JS::GCReason::API);
+  // CRITICAL: evictNursery() schedules async NurserySweepTask on TaskController
+  // which sweeps BufferAllocator chunks; join both Nursery tasks BEFORE
+  // protecting any BufferChunk / ArenaChunk pages PROT_NONE!
+  rt->gc.nursery().joinSweepTask();
+  rt->gc.nursery().joinDecommitTask();
   rt->gc.waitBackgroundSweepEnd();
+  rt->gc.waitBackgroundDecommitEnd();
+  rt->gc.waitBackgroundFreeEnd();
 
   // 1. Freeze committed BufferAllocator tenured chunk payload slices.
   zone->bufferAllocator.forEachColdChunkPayload(visitor, closure);

@@ -2039,6 +2039,9 @@ Nursery::WasBufferMoved js::Nursery::maybeMoveRawBufferOnPromotion(
 void js::Nursery::sweepBuffers() {
   for (ZonesIter zone(runtime(), WithAtoms); !zone.done(); zone.next()) {
     if (zone->bufferAllocator.startMinorSweeping()) {
+      // Ensure any cold-frozen chunks in this zone are thawed on the main
+      // thread before handing bufferAllocator to background NurserySweepTask.
+      gc->thawColdZone(zone.get());
       sweepTask->queueAllocatorToSweep(zone->bufferAllocator);
     }
   }

@@ -49,6 +49,8 @@ class ColdMemoryCompressor {
   // BFCache WindowIDs, and JS::Zone pointers.
   static constexpr uint64_t kBFCacheOwnerTag = (uint64_t(1) << 62);
   static constexpr uint64_t kZoneOwnerTag = (uint64_t(1) << 61);
+  static constexpr uint64_t kRuntimeOwnerTag = (uint64_t(1) << 60);
+  static constexpr uint64_t kWorkerOwnerTag = (uint64_t(1) << 59);
 
   // Register SpiderMonkey release/touch/fault/zone-thaw hooks & about:memory
   // reporter once.
@@ -96,9 +98,21 @@ class ColdMemoryCompressor {
                                      uint64_t aOwnerId,
                                      size_t aMinBytes = 64 * 1024);
 
-  // Freeze quiescent single-realm JS Zone ArenaChunks & BufferChunks in 64 KiB
-  // PROT_NONE blocks with on-demand page-fault decompression.
-  static size_t CompressZoneChunks(JSContext* aCx, JS::Zone* aZone);
+  // Freeze quiescent JS Zone ArenaChunks & BufferChunks in 64 KiB PROT_NONE
+  // blocks with on-demand page-fault decompression. Set aAllowMultiRealm=true
+  // only when all tabs in the content process are hidden/suspended.
+  static size_t CompressZoneChunks(JSContext* aCx, JS::Zone* aZone,
+                                   bool aAllowMultiRealm = false);
+
+  // Freeze all non-system content Zones in a completely hidden/L3 content
+  // process (including multi-realm zones with helper iframes).
+  static size_t CompressAllProcessZones(JSContext* aCx);
+
+  // Cold-compress large read-only JSRuntime script-data (bytecode) and
+  // SharedImmutableStringsCache source buffers (>= aMinBytes) in quiescent
+  // hidden processes.
+  static size_t CompressRuntimeBuffers(JSContext* aCx,
+                                       size_t aMinBytes = 32 * 1024);
 
   // Thaw any frozen chunks associated with aZone.
   static size_t ThawZoneChunks(JS::Zone* aZone);

@@ -32,6 +32,7 @@
 #include "vm/InternalThreadPool.h"
 #include "vm/MutexIDs.h"
 #include "wasm/WasmGenerator.h"
+#include "wasm/WasmSignalHandlers.h"
 
 using namespace js;
 
@@ -542,6 +543,10 @@ bool GlobalHelperThreadState::canStartTasks(
 void JS::RunHelperThreadTask(HelperThreadTask* task) {
   MOZ_ASSERT(task);
   MOZ_ASSERT(CanUseExtraThreads());
+
+  // Firefox ULTRA: Ensure helper threads on macOS have the Mach exception port
+  // bound so cold-frozen pages fault & decompress transparently on any thread.
+  js::wasm::EnsureColdFaultHandlerOnHelperThread();
 
   AutoLockHelperThreadState lock;
 

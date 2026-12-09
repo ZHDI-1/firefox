@@ -45,6 +45,11 @@ void EnsureEagerProcessSignalHandlers();
 // the 'WebAssembly' object on the global object.
 bool EnsureFullSignalHandlers(JSContext* cx);
 
+// Firefox ULTRA: Bind the macOS Mach exception port on JS helper threads so
+// any off-thread task touching a PROT_NONE cold page transparently faults and
+// decompresses instead of crashing with KERN_PROTECTION_FAILURE.
+void EnsureColdFaultHandlerOnHelperThread();
+
 // Return whether, with the given simulator register state, a memory access to
 // 'addr' of size 'numBytes' needs to trap and, if so, where the simulator
 // should redirect pc to.

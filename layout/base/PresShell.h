@@ -3569,6 +3569,7 @@ class PresShell final : public nsStubDocumentObserver,
   bool mPendingRestoreHibernatedScroll : 1;
   nsPoint mHibernatedRootScrollPos;
   nsCOMPtr<nsILayoutHistoryState> mHibernationHistoryState;
+  nsTArray<RefPtr<dom::Element>> mHibernatedSubtreeRoots;
   nsTHashMap<nsPtrHashKey<const nsIFrame>, UniquePtr<FrameProperties>>
       mFrameProperties;
   nsTHashMap<nsPtrHashKey<const nsIFrame>, SmallPointerArray<nsDisplayItem>>

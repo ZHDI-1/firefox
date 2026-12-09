@@ -15,6 +15,7 @@
 #include "js/experimental/JSStencil.h"  // JS::GetScriptSourceText
 #include "mozilla/HalTypes.h"           // hal::CONTENT_PROCESS_ID_*
 #include "mozilla/Maybe.h"              // Maybe, Some, Nothing
+#include "mozilla/MemoryBudgetBroker.h"
 #include "mozilla/TaskController.h"     // TaskController, Task
 #include "mozilla/dom/ContentChild.h"   // dom::ContentChild
 #include "mozilla/dom/ContentParent.h"  // dom::ContentParent
@@ -303,6 +304,28 @@ void SharedScriptCache::ClearInProcessForMemoryPressure() {
   }
 
   SharedSubResourceCache::ClearInProcessForMemoryPressure();
+}
+
+/* static */
+void SharedScriptCache::ClearInProcessAll() {
+  if (!sSingleton) {
+    return;
+  }
+  sSingleton->ClearInProcessForMemoryPressure();
+}
+
+/* static */
+void SharedScriptCache::ClearInProcessForPrincipal(nsIPrincipal* aPrincipal) {
+  if (!sSingleton || !aPrincipal) {
+    return;
+  }
+  for (auto iter = sSingleton->mComplete.Iter(); !iter.Done(); iter.Next()) {
+    if (iter.Key().LoaderPrincipal()->Equals(aPrincipal) ||
+        iter.Key().PartitionPrincipal()->Equals(aPrincipal)) {
+      iter.Data().mResource->InvalidateCachedStencil();
+      iter.Remove();
+    }
+  }
 }
 
 void SharedScriptCache::LoadCompleted(SharedScriptCache* aCache,
@@ -662,7 +685,26 @@ void SharedScriptCache::SaveToDiskCache() {
   sSingleton->mEncodeItems.clear();
 }
 
-void SharedScriptCache::OnEntryInserted() { mEntryInserted++; }
+void SharedScriptCache::OnEntryInserted() {
+  mEntryInserted++;
+  // Firefox ULTRA (Wave I Round 1): Bound in-memory SharedScriptCache stencil
+  // count so multi-tab SPA processes do not accumulate >1 GiB of stale cached
+  // stencils while loading.
+  const size_t maxEntries = MemoryBudgetBroker::GetPressureLevel() >=
+                                    MemoryBudgetBroker::PressureLevel::Elevated
+                                ? 24
+                                : 64;
+  if (mComplete.Count() > maxEntries) {
+    const size_t targetRemove = mComplete.Count() - (maxEntries / 2);
+    size_t removed = 0;
+    for (auto iter = mComplete.Iter(); !iter.Done() && removed < targetRemove;
+         iter.Next()) {
+      iter.Data().mResource->InvalidateCachedStencil();
+      iter.Remove();
+      ++removed;
+    }
+  }
+}
 
 void SharedScriptCache::OnEntryEverHit() { mEntryEverHit++; }
 

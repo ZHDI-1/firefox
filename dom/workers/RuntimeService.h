@@ -177,6 +177,10 @@ class RuntimeService final : public nsIObserver {
 
   void MemoryPressureAllWorkers();
 
+  // Firefox ULTRA (Wave I Round 2): Cold-pack idle worker JS heaps & buffers
+  // when every tab in this content process is hidden and at L3 hibernation.
+  void ColdPackAllWorkers();
+
   uint32_t ClampedHardwareConcurrency(bool aRFPHardcoded,
                                       bool aRFPTiered) const;
 

@@ -21323,6 +21323,8 @@
 
 - name: webgl.lose-context-on-memory-pressure
   type: RelaxedAtomicBool
+  # Firefox ULTRA: Keep false so background WebGL apps (Maps/Figma/Three.js/
+  # Photopea) never suffer black-screen context loss on wake.
   value: false
   mirror: always
 
@@ -21333,12 +21335,13 @@
 
 - name: webgl.max-contexts
   type: RelaxedAtomicUint32
-  value: 1000
+  # Firefox ULTRA: Reasonable safety ceiling without losing normal user tabs.
+  value: 64
   mirror: always
 
 - name: webgl.max-contexts-per-principal
   type: RelaxedAtomicUint32
-  value: 300
+  value: 24
   mirror: always
 
 - name: webgl.max-size-per-texture-mib

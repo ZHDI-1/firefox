@@ -14,6 +14,7 @@
 
 #include "js/AllocPolicy.h"
 #include "js/HashTable.h"
+#include "js/GCAPI.h"
 #include "js/UniquePtr.h"
 #include "js/Utility.h"
 #include "threading/ExclusiveData.h"
@@ -168,6 +169,32 @@ class SharedImmutableStringsCache {
     return singleton_;
   }
 
+  // Firefox ULTRA (Wave I Round 2): Visit immutable source strings >= minBytes
+  // while holding strong SharedImmutableString refs outside inner_ lock.
+  void forEachColdString(size_t minBytes, JS::ColdBufferVisitor visitor,
+                         void* closure) const {
+    if (!inner_ || !visitor) {
+      return;
+    }
+    Vector<SharedImmutableString, 32, SystemAllocPolicy> held;
+    {
+      auto locked = inner_->lock();
+      for (auto iter = locked->set.iter(); !iter.done(); iter.next()) {
+        StringBox* box = iter.get().get();
+        if (box && box->chars() && box->length() >= minBytes) {
+          box->refcount++;
+          if (!held.emplaceBack(box)) {
+            box->refcount--;
+            break;
+          }
+        }
+      }
+    }
+    for (const SharedImmutableString& str : held) {
+      visitor(const_cast<char*>(str.chars()), str.length(), closure);
+    }
+  }
+
  private:
   SharedImmutableStringsCache() = default;
   ~SharedImmutableStringsCache() = default;
@@ -226,6 +253,9 @@ class SharedImmutableStringsCache {
           "There are `SharedImmutable[TwoByte]String`s outliving their "
           "associated cache! This always leads to use-after-free in the "
           "`~SharedImmutableString` destructor!");
+      if (chars_ && length_ >= 32 * 1024) {
+        JS::NotifyColdBufferReleased(chars_.get(), length_);
+      }
     }
 
     const char* chars() const { return chars_.get(); }

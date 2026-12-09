@@ -66,6 +66,10 @@ JS_PUBLIC_API bool JS::EnsureColdPageFaultHandlerOnCurrentThread(
   return js::wasm::EnsureFullSignalHandlers(cx);
 }
 
+JS_PUBLIC_API void JS::EnsureColdFaultHandlerOnHelperThread() {
+  js::wasm::EnsureColdFaultHandlerOnHelperThread();
+}
+
 #if !defined(JS_CODEGEN_NONE)
 
 // =============================================================================
@@ -759,6 +763,8 @@ static bool HandleMachException(const ExceptionRequest& request) {
 }
 
 static mach_port_t sMachDebugPort = MACH_PORT_NULL;
+static mozilla::Atomic<mach_port_t, mozilla::ReleaseAcquire>
+    sMachDebugPortReady(MACH_PORT_NULL);
 
 static void MachExceptionHandlerThread() {
   ThisThread::SetName("JS Wasm MachExceptionHandler");
@@ -1016,6 +1022,7 @@ static bool EnsureLazyProcessSignalHandlers() {
     return false;
   }
   handlerThread.detach();
+  sMachDebugPortReady = sMachDebugPort;
 #  endif
 
   lazyInstallState->success = true;
@@ -1068,6 +1075,23 @@ bool wasm::EnsureFullSignalHandlers(JSContext* cx) {
 
   cx->wasm().haveSignalHandlers = true;
   return true;
+#endif
+}
+
+void wasm::EnsureColdFaultHandlerOnHelperThread() {
+#if defined(XP_DARWIN) && !defined(JS_CODEGEN_NONE)
+  static thread_local mach_port_t sHelperRegisteredPort = MACH_PORT_NULL;
+  mach_port_t port = sMachDebugPortReady;
+  if (port != MACH_PORT_NULL && sHelperRegisteredPort != port) {
+    thread_port_t thisThread = mach_thread_self();
+    if (thread_set_exception_ports(
+            thisThread, EXC_MASK_BAD_ACCESS, port,
+            EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES,
+            THREAD_STATE_NONE) == KERN_SUCCESS) {
+      sHelperRegisteredPort = port;
+    }
+    mach_port_deallocate(mach_task_self(), thisThread);
+  }
 #endif
 }
 

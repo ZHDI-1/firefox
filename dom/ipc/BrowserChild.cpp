@@ -21,6 +21,10 @@
 #include "mozilla/Assertions.h"
 #include "mozilla/BasePrincipal.h"
 #include "mozilla/ColdMemoryCompressor.h"
+#include "mozilla/SharedStyleSheetCache.h"
+#include "mozilla/dom/HTMLCanvasElement.h"
+#include "mozilla/dom/SharedScriptCache.h"
+#include "mozilla/dom/workerinternals/RuntimeService.h"
 #include "mozilla/EventForwards.h"
 #include "mozilla/EventListenerManager.h"
 #include "mozilla/HoldDropJSObjects.h"
@@ -3166,6 +3170,39 @@ static bool HasAnyVisibleBrowserChildInProcess() {
   return false;
 }
 
+static bool AllBrowserChildrenHibernatedAtLeast(uint32_t aMinLevel) {
+  StaticMutexAutoLock lock(sBrowserChildrenMutex);
+  if (!sBrowserChildren || sBrowserChildren->IsEmpty()) {
+    return false;
+  }
+  bool sawRealChild = false;
+  for (BrowserChild* child : sBrowserChildren->Values()) {
+    if (!child) {
+      continue;
+    }
+    if (child->IsVisible()) {
+      return false;
+    }
+    // Ignore blank/about: placeholder tabs (e.g., about:blank anchor tabs)
+    // so a single empty tab in a shared web process never blocks all other
+    // heavy SPAs in that process from entering process-wide L3 cold-pack.
+    RefPtr<Document> doc = child->GetTopLevelDocument();
+    if (!doc) {
+      continue;
+    }
+    if (nsIURI* uri = doc->GetDocumentURI()) {
+      if (uri->SchemeIs("about")) {
+        continue;
+      }
+    }
+    sawRealChild = true;
+    if (child->GetHibernationLevel() < aMinLevel) {
+      return false;
+    }
+  }
+  return sawRealChild;
+}
+
 mozilla::ipc::IPCResult BrowserChild::RecvSetHibernationLevel(
     const uint32_t& aLevel) {
   if (aLevel == 0 || IsVisible()) {
@@ -3265,7 +3302,7 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
   };
 
   // L1: Shed-Transient (RDL, TextRuns, RuleTree, decoded image surfaces).
-  if (aLevel >= 1 && mHibernationLevel < 1) {
+  if (aLevel >= 1 && aLevel < 30 && mHibernationLevel < 1) {
     if (mPuppetWidget && mPuppetWidget->HasWindowRenderer()) {
       ClearCachedResources();
     }
@@ -3288,9 +3325,10 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
   }
 
   // L2: Compact & Freeze (suspend background timers, discard unlocked surfaces,
-  // flush font word caches, shrink nursery, run unified shrinking/compacting
-  // GC + CC, purge allocator).
-  if (aLevel >= 2 && mHibernationLevel < 2) {
+  // flush WebRender orphaned image keys, clear script/stylesheet stencil caches,
+  // shrink workers, flush font word caches, shrink nursery, run zone-scoped
+  // shrinking GC + arena decommit without thawing sibling L3 tabs, purge allocator).
+  if (aLevel >= 2 && aLevel < 30 && mHibernationLevel < 2) {
     if (inner && !mHibernationSuspended) {
       inner->Suspend(/* aIncludeSubWindows = */ true);
       mHibernationSuspended = true;
@@ -3303,24 +3341,43 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
         subPS->HibernateFrameTree();
       }
     });
+    // Firefox ULTRA (Wave I Round 1): Re-clear WebRender cached resources AFTER
+    // suspending timers and discarding tracked images so ImageKeys painted
+    // between L1 and L2 are cleanly unregistered instead of leaking as
+    // creator_ref:0, compositor_ref:1 in SharedSurfacesParent!
+    if (mPuppetWidget && mPuppetWidget->HasWindowRenderer()) {
+      ClearCachedResources();
+    }
     if (gfxFontCache* fontCache = gfxFontCache::GetCache()) {
       fontCache->FlushShapedWordCaches();
     }
     // Firefox ULTRA (Wave F, Point 5): Deduplicate tenured JSLinearStrings
     // (>= 24 chars) across hibernated windows before compacting GC.
-    forEachDoc([](Document* aDoc) {
+    nsTArray<JS::Zone*> tabZones;
+    forEachDoc([&](Document* aDoc) {
       if (nsGlobalWindowInner* win =
               nsGlobalWindowInner::Cast(aDoc->GetInnerWindow())) {
         AutoJSAPI jsapi;
         if (jsapi.Init(win)) {
           if (JS::Zone* zone = js::GetContextZone(jsapi.cx())) {
             JS::DeduplicateZoneStrings(jsapi.cx(), zone, 24);
+            if (!tabZones.Contains(zone)) {
+              tabZones.AppendElement(zone);
+            }
           }
         }
       }
     });
     const bool allHidden = !HasAnyVisibleBrowserChildInProcess();
     if (allHidden) {
+      // Clear SharedScriptCache (1+ GiB on real SPAs!) & SharedStyleSheetCache.
+      dom::SharedScriptCache::ClearInProcessAll();
+      SharedStyleSheetCache::ClearInProcessAll();
+      // Trim background Dedicated/Shared Web Workers (Maps, Docs, PDF.js, etc.).
+      if (auto* workerRT = dom::workerinternals::RuntimeService::GetService()) {
+        workerRT->MemoryPressureAllWorkers();
+        workerRT->GarbageCollectAllWorkers(/* aShrinking = */ true);
+      }
 #ifdef MOZ_PHC
       // Stop allocating new 16 KiB PHC guard-isolated slots while this content
       // process has zero visible tabs; existing PHC slots still free cleanly.
@@ -3333,18 +3390,52 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
           JS_SetGCParameter(jsapi.cx(), JSGC_MAX_NURSERY_BYTES, 256 * 1024);
         }
       }
-      nsJSContext::RunUnifiedDomJsSweep(JS::GCReason::PAGE_HIDE);
+      if (!ColdMemoryCompressor::HasCompressedBlocks()) {
+        // Safe to run full unified GC+CC when no sibling tab is L3-frozen yet.
+        nsJSContext::RunUnifiedDomJsSweep(JS::GCReason::PAGE_HIDE);
+      } else if (inner) {
+        // CRITICAL (Wave I Round 1): Do NOT run PrepareForFullGC when sibling
+        // tabs in this shared process are already L3-frozen — run zone-scoped
+        // shrinking GC only on this tab's zones so frozen siblings stay frozen!
+        AutoJSAPI jsapi;
+        if (jsapi.Init(inner)) {
+          JSContext* cx = jsapi.cx();
+          for (JS::Zone* z : tabZones) {
+            JS::PrepareZoneForGC(cx, z);
+          }
+          if (!tabZones.IsEmpty()) {
+            JS::NonIncrementalGC(cx, JS::GCOptions::Shrink,
+                                 JS::GCReason::PAGE_HIDE);
+          }
+          JS::DecommitUnusedArenas(cx);
+        }
+      }
+      if (inner) {
+        AutoJSAPI jsapi;
+        if (jsapi.Init(inner)) {
+          JS::DecommitUnusedArenas(jsapi.cx());
+        }
+      }
     } else if (inner) {
+      if (doc) {
+        if (nsIPrincipal* prin = doc->NodePrincipal()) {
+          dom::SharedScriptCache::ClearInProcessForPrincipal(prin);
+          SharedStyleSheetCache::ClearInProcessForPrincipal(prin);
+        }
+      }
       // Even when sharing a SharedWeb process with an active tab, still shrink
-      // & compact this hibernated tab's own JS zone.
+      // & compact this hibernated tab's own JS zones.
       AutoJSAPI jsapi;
       if (jsapi.Init(inner)) {
         JSContext* cx = jsapi.cx();
-        if (JS::Zone* zone = js::GetContextZone(cx)) {
-          JS::PrepareZoneForGC(cx, zone);
+        for (JS::Zone* z : tabZones) {
+          JS::PrepareZoneForGC(cx, z);
+        }
+        if (!tabZones.IsEmpty()) {
           JS::NonIncrementalGC(cx, JS::GCOptions::Shrink,
                                JS::GCReason::PAGE_HIDE);
         }
+        JS::DecommitUnusedArenas(cx);
       }
     }
 #ifdef MOZ_MEMORY
@@ -3357,10 +3448,16 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
   }
 
   // L3: Cold-Pack (LZ4-compress large cold ArrayBuffers, TypedArrays, Wasm
-  // linear memory, long strings >= 32 KiB, large DOM text buffers, AND
-  // quiescent single-realm JS Zone ArenaChunks/BufferChunks in 64 KiB
-  // PROT_NONE blocks with transparent on-demand page-fault decompression).
-  if (aLevel >= 3 && mHibernationLevel < 3) {
+  // linear memory, long strings >= 32 KiB, large DOM text buffers, release
+  // background WebGL/Canvas2D GPU backing stores, AND freeze quiescent JS Zone
+  // ArenaChunks/BufferChunks in 64 KiB PROT_NONE blocks with transparent
+  // on-demand page-fault decompression).
+  // aLevel == 30 is a periodic re-pack pass for already-L3 quiet processes.
+  const bool isL3Repack = (aLevel == 30 && mHibernationLevel >= 3);
+  if ((aLevel >= 3 && aLevel < 30 && mHibernationLevel < 3) || isL3Repack) {
+    const bool allHidden = !HasAnyVisibleBrowserChildInProcess();
+    const bool allSuspended =
+        allHidden && AllBrowserChildrenHibernatedAtLeast(2);
     auto compressWindow = [&](nsGlobalWindowInner* aWin) {
       if (!aWin) {
         return;
@@ -3368,11 +3465,20 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
       AutoJSAPI jsapi;
       if (jsapi.Init(aWin)) {
         JSContext* cx = jsapi.cx();
+        JS::Zone* zone = js::GetContextZone(cx);
+        // CRITICAL (Wave I Round 2): Never walk ZoneAllCellIter /
+        // ForEachColdArrayBuffer on an already-frozen Zone — doing so would
+        // fault-decompress every ArenaChunk just to re-compress it!
+        if (zone && ColdMemoryCompressor::HasColdBlocksForOwner(
+                        ColdMemoryCompressor::kZoneOwnerTag |
+                        uint64_t(uintptr_t(zone)))) {
+          return;
+        }
         JS::Realm* realm = JS::GetCurrentRealmOrNull(cx);
         ColdMemoryCompressor::CompressRealmBuffers(cx, realm, ownerId,
                                                    32 * 1024);
-        if (JS::Zone* zone = js::GetContextZone(cx)) {
-          ColdMemoryCompressor::CompressZoneChunks(cx, zone);
+        if (zone) {
+          ColdMemoryCompressor::CompressZoneChunks(cx, zone, allSuspended);
         }
       }
     };
@@ -3384,28 +3490,66 @@ void BrowserChild::ApplyHibernationLevel(uint32_t aLevel) {
           compressWindow(subWin);
         }
       }
-      // Compress large DOM CharacterData (nsTextNode) buffers >= 32 KiB.
-      if (Element* root = aDoc->GetRootElement()) {
-        for (nsIContent* node = root->GetFirstChild(); node;
-             node = node->GetNextNode(root)) {
-          if (dom::CharacterData* cd = dom::CharacterData::FromNode(node)) {
-            const auto& buf = cd->DataBuffer();
-            if (!buf.Is2b() && buf.GetLength() >= 32 * 1024) {
-              ColdMemoryCompressor::CompressRange(
-                  ownerId, const_cast<char*>(buf.Get1b()), buf.GetLength(),
-                  /* aProtectNone = */ true);
+      if (!isL3Repack) {
+        // Compress large DOM CharacterData (nsTextNode) buffers >= 32 KiB
+        // and release background WebGL / Canvas2D GPU backing stores.
+        if (Element* root = aDoc->GetRootElement()) {
+          for (nsIContent* node = root->GetFirstChild(); node;
+               node = node->GetNextNode(root)) {
+            if (dom::CharacterData* cd = dom::CharacterData::FromNode(node)) {
+              const auto& buf = cd->DataBuffer();
+              if (!buf.Is2b() && buf.GetLength() >= 32 * 1024) {
+                ColdMemoryCompressor::CompressRange(
+                    ownerId, const_cast<char*>(buf.Get1b()), buf.GetLength(),
+                    /* aProtectNone = */ true);
+              }
+            } else if (dom::HTMLCanvasElement* canvas =
+                           dom::HTMLCanvasElement::FromNode(node)) {
+              // Trim non-destructive 2D canvas transient caches only; NEVER
+              // force-lose WebGL contexts (avoids black-screen regressions on
+              // sites that do not implement webglcontextrestored).
+              if (!canvas->GetWebGLContext()) {
+                canvas->OnMemoryPressure();
+              }
             }
           }
         }
       }
     });
+    if (!isL3Repack) {
+      mHibernationLevel = 3;
+    }
+    // When EVERY tab in this content process is now in L3 & suspended, run a
+    // final process-wide arena decommit, script/style cache flush, and whole-
+    // process content Zone freeze (catching multi-realm SPA zones & helper
+    // iframes as well as any chunks thawed by prior CC passes).
+    if (allHidden && AllBrowserChildrenHibernatedAtLeast(3)) {
+      dom::SharedScriptCache::ClearInProcessAll();
+      SharedStyleSheetCache::ClearInProcessAll();
+      if (mPuppetWidget && mPuppetWidget->HasWindowRenderer()) {
+        ClearCachedResources();
+      }
+      // Cold-pack idle Dedicated/Shared Web Workers in this 100%-L3 process.
+      if (auto* workerRT = dom::workerinternals::RuntimeService::GetService()) {
+        workerRT->ColdPackAllWorkers();
+      }
+      if (inner) {
+        AutoJSAPI jsapi;
+        if (jsapi.Init(inner)) {
+          JS::DecommitUnusedArenas(jsapi.cx());
+          ColdMemoryCompressor::CompressAllProcessZones(jsapi.cx());
+          // Cold-compress large read-only JSRuntime script-data (bytecode) and
+          // SharedImmutableStringsCache JS source buffers (>= 32 KiB).
+          ColdMemoryCompressor::CompressRuntimeBuffers(jsapi.cx(), 32 * 1024);
+        }
+      }
+    }
 #ifdef MOZ_MEMORY
     jemalloc_free_dirty_pages();
 #  ifdef XP_DARWIN
     jemalloc_purge_freed_pages();
 #  endif
 #endif
-    mHibernationLevel = 3;
   }
 }
 

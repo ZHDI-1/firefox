@@ -21,6 +21,7 @@
 #include "frontend/TypedIndex.h"       // js::frontend::TypedIndex
 #include "js/AllocPolicy.h"            // js::SystemAllocPolicy
 #include "js/ColumnNumber.h"           // JS::LimitedColumnNumberOneOrigin
+#include "js/GCAPI.h"                  // JS::NotifyColdBufferReleased
 #include "js/TypeDecls.h"              // JSContext,jsbytecode
 #include "js/UniquePtr.h"              // js::UniquePtr
 #include "js/Vector.h"                 // js::Vector
@@ -663,6 +664,8 @@ class SharedImmutableScriptData {
 
   ~SharedImmutableScriptData() { reset(); }
 
+  bool isExternalData() const { return isExternal(); }
+
  private:
   bool isExternal() const { return refCountAndExternalFlags_ & IsExternalFlag; }
   void setIsExternal() { refCountAndExternalFlags_ |= IsExternalFlag; }
@@ -670,6 +673,10 @@ class SharedImmutableScriptData {
 
   void reset() {
     if (isd_ && !isExternal()) {
+      auto span = isd_->immutableData();
+      if (span.size() >= 32 * 1024) {
+        JS::NotifyColdBufferReleased(isd_, span.size());
+      }
       js_delete(isd_);
     }
     isd_ = nullptr;

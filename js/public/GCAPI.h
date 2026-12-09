@@ -1076,6 +1076,7 @@ extern JS_PUBLIC_API void SetColdBufferTouchCallback(
 extern JS_PUBLIC_API void SetColdPageFaultHandler(ColdPageFaultHandler cb);
 extern JS_PUBLIC_API bool EnsureColdPageFaultHandlerOnCurrentThread(
     JSContext* cx);
+extern JS_PUBLIC_API void EnsureColdFaultHandlerOnHelperThread();
 extern JS_PUBLIC_API void SetColdZoneThawCallback(ColdZoneThawCallback cb);
 extern JS_PUBLIC_API void SetColdZoneFrozenQueryCallback(
     ColdZoneFrozenQueryCallback cb);
@@ -1094,7 +1095,17 @@ extern JS_PUBLIC_API size_t DeduplicateZoneStrings(JSContext* cx,
                                                    size_t minLength = 24);
 extern JS_PUBLIC_API void ForEachColdZoneChunk(JSContext* cx, JS::Zone* zone,
                                                ColdBufferVisitor visitor,
-                                               void* closure);
+                                               void* closure,
+                                               bool allowMultiRealm = false);
+using ColdZoneVisitor = void (*)(JS::Zone* zone, void* closure);
+extern JS_PUBLIC_API void ForEachColdProcessZone(JSContext* cx,
+                                                 ColdZoneVisitor visitor,
+                                                 void* closure);
+extern JS_PUBLIC_API void ForEachColdRuntimeBuffers(JSContext* cx,
+                                                    size_t minBytes,
+                                                    ColdBufferVisitor visitor,
+                                                    void* closure);
+extern JS_PUBLIC_API void DecommitUnusedArenas(JSContext* cx);
 
 /**
  * Pass a subclass of this "abstract" class to callees to require that they

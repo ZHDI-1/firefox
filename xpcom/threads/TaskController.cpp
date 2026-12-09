@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "GeckoProfiler.h"
+#include "js/GCAPI.h"
 #include "mozilla/AppShutdown.h"
 #include "mozilla/BackgroundHangMonitor.h"
 #include "mozilla/EventQueue.h"
@@ -476,6 +477,10 @@ void TaskController::RunPoolThread(PoolThread* aThread) {
 
     {
       MutexAutoUnlock unlock(mGraphMutex);
+      // Firefox ULTRA (Wave I Round 2): Ensure every TaskController pool thread
+      // on macOS has the Mach exception port bound so any off-thread task
+      // touching a PROT_NONE cold page faults and decompresses transparently.
+      JS::EnsureColdFaultHandlerOnHelperThread();
       taskCompleted = RunTask(task) == Task::TaskResult::Complete;
     }
 

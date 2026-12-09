@@ -76,6 +76,20 @@ class SharedStyleSheetCache final
                       const Maybe<OriginAttributesPattern>& aPattern,
                       const Maybe<nsCString>& aURL);
 
+  // Firefox ULTRA (Wave I Round 1): Flush cached stylesheets in this process
+  // when background tabs hibernate.
+  static void ClearInProcessAll() {
+    if (sSingleton) {
+      sSingleton->ClearInProcess(Nothing(), Nothing(), Nothing(), Nothing(),
+                                 Nothing());
+    }
+  }
+  static void ClearInProcessForPrincipal(nsIPrincipal* aPrincipal) {
+    if (sSingleton && aPrincipal) {
+      sSingleton->EvictPrincipal(aPrincipal);
+    }
+  }
+
   size_t SizeOfIncludingThis(MallocSizeOf) const;
 
   struct InlineSheetEntry {

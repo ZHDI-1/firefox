@@ -532,6 +532,8 @@ class WorkerPrivate final
 
   void MemoryPressureInternal();
 
+  void ColdPackIdleWorkerInternal(JSContext* aCx);
+
   typedef MozPromise<uint64_t, nsresult, true> JSMemoryUsagePromise;
   RefPtr<JSMemoryUsagePromise> GetJSMemoryUsage();
 
@@ -1206,6 +1208,8 @@ class WorkerPrivate final
   Document* GetDocument() const;
 
   void MemoryPressure();
+
+  void ColdPackIdleWorker();
 
   void UpdateContextOptions(const JS::ContextOptions& aContextOptions);
 

@@ -404,3 +404,73 @@ TEST(UltraMemory, UnifiedDOMHeapSinglePassCycleGC) {
   JS::NonIncrementalGC(cx, JS::GCOptions::Normal, JS::GCReason::API);
   EXPECT_EQ(destroyed, 4);
 }
+
+TEST(UltraMemory, ColdMemoryCompressorHybridZlibAndPageFault) {
+  JSContext* cx = mozilla::CycleCollectedJSContext::Get()
+                      ? mozilla::CycleCollectedJSContext::Get()->Context()
+                      : nullptr;
+  ASSERT_TRUE(cx != nullptr);
+  ASSERT_TRUE(ColdMemoryCompressor::EnsureFaultHandlerForThread(cx));
+
+  constexpr size_t kSize = 256 * 1024;
+  void* raw = nullptr;
+#if !defined(XP_WIN)
+  raw = mmap(nullptr, kSize, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANON, -1, 0);
+  ASSERT_NE(raw, MAP_FAILED);
+#else
+  raw = VirtualAlloc(nullptr, kSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+  ASSERT_NE(raw, nullptr);
+#endif
+
+  // Fill with dense structured pseudo-JS-heap data (64-bit tagged pointers +
+  // ASCII JSON-like records) where LZ4 output >= 20% so hybrid zlib triggers.
+  auto* bytes = static_cast<uint8_t*>(raw);
+  std::vector<uint8_t> golden(kSize);
+  const char* vocab[] = {"function", "prototype", "window", "document",
+                         "addEventListener", "getComputedStyle", "className",
+                         "transform"};
+  uint32_t rng = 0x13579BDFu;
+  size_t pos = 0;
+  while (pos + 16 <= kSize) {
+    rng = rng * 1664525u + 1013904223u;
+    if ((rng & 3u) == 0u) {
+      // Simulated 64-bit pointer into a 4 GiB cage
+      uint64_t ptr = 0x0000123400000000ULL | ((rng >> 4) & 0x000FFFF0u);
+      std::memcpy(bytes + pos, &ptr, 8);
+      pos += 8;
+    } else {
+      const char* w = vocab[(rng >> 12) & 7u];
+      size_t len = std::min(std::strlen(w), kSize - pos);
+      std::memcpy(bytes + pos, w, len);
+      pos += len;
+    }
+  }
+  while (pos < kSize) {
+    bytes[pos++] = uint8_t(pos & 0xFFu);
+  }
+  std::memcpy(golden.data(), bytes, kSize);
+
+  const uint64_t owner = 0xDEADBEEF12345678ULL;
+  auto before = ColdMemoryCompressor::GetStats();
+  size_t blocks = ColdMemoryCompressor::CompressRangeChunked(
+      owner, raw, kSize, 64 * 1024, /* aProtectNone = */ true);
+  EXPECT_EQ(blocks, 4u);
+  auto after = ColdMemoryCompressor::GetStats();
+  EXPECT_GT(after.mSavedBytes, before.mSavedBytes + 128 * 1024);
+
+  // Trigger transparent allocation-free raw-deflate page-fault decompression
+  // across every 64 KiB chunk and verify byte-exact equality!
+  for (size_t off = 0; off < kSize; off += 64 * 1024) {
+    volatile uint8_t b = bytes[off + 123];
+    EXPECT_EQ(b, golden[off + 123]);
+  }
+  EXPECT_EQ(std::memcmp(bytes, golden.data(), kSize), 0);
+
+  ColdMemoryCompressor::DiscardRange(raw, kSize);
+#if !defined(XP_WIN)
+  munmap(raw, kSize);
+#else
+  VirtualFree(raw, 0, MEM_RELEASE);
+#endif
+}

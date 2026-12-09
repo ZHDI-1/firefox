@@ -269,6 +269,11 @@ class SharedScriptCache final
                     const Maybe<OriginAttributesPattern>& aPattern = Nothing(),
                     const Maybe<nsCString>& aURL = Nothing());
 
+  // Firefox ULTRA (Wave I Round 1): Unconditionally flush cached JS stencils
+  // in the current content process during hibernation / budget trim.
+  static void ClearInProcessAll();
+  static void ClearInProcessForPrincipal(nsIPrincipal* aPrincipal);
+
   static void Invalidate();
 
   static bool GetCachedScriptSource(JSContext* aCx, const nsACString& aKey,

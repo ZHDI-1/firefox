@@ -463,6 +463,8 @@ class GCRuntime {
   void waitBackgroundDecommitEnd();
   void waitBackgroundAllocEnd() { allocTask.cancelAndWait(); }
   void waitBackgroundFreeEnd();
+  void decommitUnusedArenasNow();
+  void thawColdZone(JS::Zone* zone);
   void waitForBackgroundTasks();
   bool isWaitingOnBackgroundTask() const;
   bool pauseBackgroundMarking();
